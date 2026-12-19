@@ -308,14 +308,19 @@ fn sm4_util<'py>(
     Ok(PyBytes::new(py, &out))
 }
 
-/// Reusable pre-expanded SM4 cipher held by `fast_gmssld.sm4.CryptSM4`.
-#[pyclass]
-struct RustSm4 {
+struct RustSm4State {
     key: Option<Sm4Key>,
-    #[pyo3(get, set)]
     mode: i32,
-    #[pyo3(get, set)]
     padding_mode: i32,
+}
+
+/// Reusable pre-expanded SM4 cipher held by `fast_gmssld.sm4.CryptSM4`.
+///
+/// Declared `frozen` with an internal `RwLock` so concurrent free-threaded Python
+/// callers (`3.14t` / `3.15t`) can share instances without PyClass borrow locks.
+#[pyclass(frozen)]
+struct RustSm4 {
+    state: RwLock<RustSm4State>,
 }
 
 #[pymethods]
@@ -324,17 +329,40 @@ impl RustSm4 {
     #[pyo3(signature = (mode=0, padding_mode=0))]
     fn new(mode: i32, padding_mode: i32) -> Self {
         Self {
-            key: None,
-            mode,
-            padding_mode,
+            state: RwLock::new(RustSm4State {
+                key: None,
+                mode,
+                padding_mode,
+            }),
         }
     }
 
-    fn set_key(&mut self, key: &Bound<'_, PyAny>, mode: i32) -> PyResult<()> {
+    #[getter]
+    fn mode(&self) -> i32 {
+        self.state.read().mode
+    }
+
+    #[setter]
+    fn set_mode(&self, value: i32) {
+        self.state.write().mode = value;
+    }
+
+    #[getter]
+    fn padding_mode(&self) -> i32 {
+        self.state.read().padding_mode
+    }
+
+    #[setter]
+    fn set_padding_mode(&self, value: i32) {
+        self.state.write().padding_mode = value;
+    }
+
+    fn set_key(&self, key: &Bound<'_, PyAny>, mode: i32) -> PyResult<()> {
         let key_bytes = extract_raw_bytes(key)?;
         let sm4_key = get_or_insert_sm4_key(key_bytes.as_ref())?;
-        self.key = Some(sm4_key);
-        self.mode = mode;
+        let mut guard = self.state.write();
+        guard.key = Some(sm4_key);
+        guard.mode = mode;
         Ok(())
     }
 
@@ -343,13 +371,19 @@ impl RustSm4 {
         py: Python<'py>,
         input_data: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyBytes>> {
-        let sm4_key = self
-            .key
-            .as_ref()
-            .ok_or_else(|| PyValueError::new_err("SM4 key has not been set"))?;
+        let (sm4_key, is_enc, pad) = {
+            let guard = self.state.read();
+            let sm4_key = guard
+                .key
+                .clone()
+                .ok_or_else(|| PyValueError::new_err("SM4 key has not been set"))?;
+            (
+                sm4_key,
+                guard.mode == 0,
+                PaddingMode::from_int(guard.padding_mode),
+            )
+        };
         let data = extract_raw_bytes(input_data)?;
-        let pad = PaddingMode::from_int(self.padding_mode);
-        let is_enc = self.mode == 0;
         let run = || {
             if is_enc {
                 sm4_key.encrypt_ecb(data.as_ref(), pad)
@@ -372,14 +406,20 @@ impl RustSm4 {
         iv: &Bound<'py, PyAny>,
         input_data: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyBytes>> {
-        let sm4_key = self
-            .key
-            .as_ref()
-            .ok_or_else(|| PyValueError::new_err("SM4 key has not been set"))?;
+        let (sm4_key, is_enc, pad) = {
+            let guard = self.state.read();
+            let sm4_key = guard
+                .key
+                .clone()
+                .ok_or_else(|| PyValueError::new_err("SM4 key has not been set"))?;
+            (
+                sm4_key,
+                guard.mode == 0,
+                PaddingMode::from_int(guard.padding_mode),
+            )
+        };
         let iv_bytes = extract_raw_bytes(iv)?;
         let data = extract_raw_bytes(input_data)?;
-        let pad = PaddingMode::from_int(self.padding_mode);
-        let is_enc = self.mode == 0;
         let run = || {
             if is_enc {
                 sm4_key.encrypt_cbc(iv_bytes.as_ref(), data.as_ref(), pad)
@@ -456,7 +496,9 @@ fn sm2_util(
 }
 
 /// Reusable SM2 context backing `fast_gmssld.sm2.CryptSM2`.
-#[pyclass]
+///
+/// Declared `frozen` for lock-free concurrent use in free-threaded Python (`3.14t` / `3.15t`).
+#[pyclass(frozen)]
 struct RustSm2 {
     ctx: Arc<Sm2Context>,
 }
@@ -611,7 +653,7 @@ fn set_default_iv<'py>(py: Python<'py>, iv: &Bound<'py, PyAny>) -> PyResult<Boun
     Ok(PyBytes::new(py, &arr))
 }
 
-#[pymodule]
+#[pymodule(gil_used = false)]
 fn _fast_gmssld(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(sm3_hash_raw, m)?)?;
     m.add_function(wrap_pyfunction!(sm3_hash_util, m)?)?;

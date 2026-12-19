@@ -42,12 +42,12 @@ Python Caller (sync / asyncio / FastAPI / anyio)
 
 - **13x – 1,399x faster than pure-Python `gmssl`**: Built on formally verified `fiat-crypto` SM2 field arithmetic, precomputed basepoint tables, cached SM4 round keys, and pre-compressed HMAC-SM3 inner/outer states.
 - **Zero Python runtime dependencies**: Pure Rust compiled to native extension — no OpenSSL, no GmSSL C library, and no `pycryptodomex`.
-- **Dual-use architecture**: Import `fast-gmssld-core` directly in Rust services (no PyO3 dependency) or install `fast-gmssld` wheels in Python `3.10–3.15` (Linux `x86_64`/`aarch64`, Windows `x64`, macOS `arm64`/`x86_64`).
+- **Dual-use architecture**: Import `fast-gmssld-core` directly in Rust services (no PyO3 dependency) or install `fast-gmssld` wheels in Python `3.10–3.15` including **free-threaded `3.14t` / `3.15t`** (`gil_used = false`, Linux `x86_64`/`aarch64`, Windows `x64`, macOS `arm64`/`x86_64`).
 - **Full `gmssl` interoperability**:
   - **SM2**: Both `mode=1` (`C1C3C2`, default) and `mode=0` (`C1C2C3`); raw 64-byte `C1` (no `0x04` prefix, matching Python `gmssl`) with automatic decryption fallback for 65-byte `0x04`-prefixed ciphertexts; both raw 64-byte `r||s` and ASN.1 DER (`asn1=True`) signatures.
   - **SM3**: Standard `GB/T 32905-2016` hash, RFC 2104 `HMAC-SM3`, and `GB/T 32918.4` KDF.
   - **SM4**: `ECB` and `CBC` modes with `PKCS7` and `ZERO` padding; clean all-zero default IV (`b"\x00" * 16`) with optional runtime (`GmsslUtil.set_default_iv`) or environment (`FAST_GMSSLD_DEFAULT_IV`) override.
-- **Async & GIL-free**: Automatically releases the GIL (`py.detach`) for SM2 and multi-kilobyte payloads, while executing sub-microsecond small SM3/SM4 frames inline in `*_async` helpers to avoid thread-pool latency.
+- **Async & Free-Threaded (no-GIL) ready**: Declares `#[pymodule(gil_used = false)]` with `frozen` thread-safe classes so Python `3.14t` / `3.15t` stays truly GIL-free, releases the GIL (`py.detach`) for SM2 and multi-kilobyte payloads on standard CPython, and executes sub-microsecond small SM3/SM4 frames inline in `*_async` helpers to avoid thread-pool latency.
 
 ---
 
@@ -213,7 +213,7 @@ Measured with `python benchmarks/bench_vs_gmssl.py` using fresh random payloads 
 
 ## Building from Source & Running Tests
 
-Requirements: Rust toolchain (`1.85+`, edition 2024) and Python `3.10–3.15` (`uv` / `maturin` / `pytest`).
+Requirements: Rust toolchain (`1.85+`, edition 2024) and Python `3.10–3.15` (including free-threaded `3.14t` / `3.15t`, `uv` / `maturin` / `pytest`).
 
 ```bash
 # 1. Run Rust formatting, clippy, and unit tests

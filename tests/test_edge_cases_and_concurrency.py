@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 import os
 import subprocess
 import sys
+import sysconfig
 import unittest
 
 import fast_gmssld
@@ -461,6 +462,64 @@ class TestConcurrencyAndCacheStress(unittest.TestCase):
             futures = [pool.submit(worker, tid) for tid in range(8)]
             for fut in futures:
                 fut.result()
+
+    def test_shared_crypt_sm4_and_sm2_concurrent_threads(self):
+        """Verify frozen RustSm4 / RustSm2 instances can be shared across threads safely."""
+        priv_hex, pub_hex = GmsslUtil.sm2_generate_keypair()
+        shared_enc = sm4.CryptSM4(mode=sm4.SM4_ENCRYPT, padding_mode=sm4.PKCS7)
+        shared_enc.set_key(SAMPLE_KEY_BYTES, sm4.SM4_ENCRYPT)
+        shared_dec = sm4.CryptSM4(mode=sm4.SM4_DECRYPT, padding_mode=sm4.PKCS7)
+        shared_dec.set_key(SAMPLE_KEY_BYTES, sm4.SM4_DECRYPT)
+        shared_sm2 = sm2.CryptSM2(priv_hex, pub_hex, mode=1)
+
+        def worker(tid: int) -> None:
+            for i in range(60):
+                payload = f"shared-ctx-{tid}-{i}".encode() * (1 if i % 5 else 64)
+                ct = shared_enc.crypt_cbc(SAMPLE_IV_BYTES, payload)
+                self.assertEqual(shared_dec.crypt_cbc(SAMPLE_IV_BYTES, ct), payload)
+                ct_e = shared_enc.crypt_ecb(payload)
+                self.assertEqual(shared_dec.crypt_ecb(ct_e), payload)
+
+            msg = f"shared-sm2-{tid}".encode()
+            sm2_ct = shared_sm2.encrypt(msg)
+            assert sm2_ct is not None
+            self.assertEqual(shared_sm2.decrypt(sm2_ct), msg)
+            sig = shared_sm2.sign_with_sm3(msg)
+            assert sig is not None
+            self.assertTrue(shared_sm2.verify_with_sm3(sig, msg))
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            futures = [pool.submit(worker, tid) for tid in range(8)]
+            for fut in futures:
+                fut.result()
+
+    def test_free_threaded_gil_remains_disabled(self):
+        """On Python 3.14t/3.15t, importing & using fast_gmssld must not re-enable the GIL."""
+        if sysconfig.get_config_var("Py_GIL_DISABLED") != 1:
+            self.skipTest("Only applicable on free-threaded Python builds (Py_GIL_DISABLED=1)")
+
+        code = (
+            "import sys, warnings; "
+            "warnings.simplefilter('error', RuntimeWarning); "
+            "assert hasattr(sys, '_is_gil_enabled') and not sys._is_gil_enabled(); "
+            "from fast_gmssld import GmsslUtil, sm2, sm4; "
+            "assert not sys._is_gil_enabled(), 'Importing fast_gmssld re-enabled the GIL!'; "
+            "k = '0123456789abcdeffedcba9876543210'; "
+            "ct = GmsslUtil.sm4_enc_cbc(b'no-gil-test', k); "
+            "assert GmsslUtil.sm4_dec_cbc(ct, k) == b'no-gil-test'; "
+            "assert len(GmsslUtil.sm3_hash(b'abc')) == 64; "
+            "priv, pub = GmsslUtil.sm2_generate_keypair(); "
+            "sig = GmsslUtil.sm2_sign(b'hi', pub, priv); "
+            "assert GmsslUtil.sm2_verify(b'hi', pub, sig); "
+            "assert not sys._is_gil_enabled(), 'Using fast_gmssld re-enabled the GIL!'"
+        )
+        res = subprocess.run(
+            [sys.executable, "-c", code],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, msg=f"stderr:\n{res.stderr}")
 
 
 class TestAsyncConcurrency(unittest.IsolatedAsyncioTestCase):

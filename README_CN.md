@@ -42,12 +42,12 @@ Python 调用方（同步 / asyncio / FastAPI / anyio）
 
 - **13x ～ 1,399x 性能跃升**：底层基于形式化验证的 `fiat-crypto` SM2 域算术、预计算基点表、缓存 SM4 轮密钥与预压缩 HMAC-SM3 状态。
 - **零 Python 运行时依赖**：无需安装 OpenSSL、GmSSL C 库或 `pycryptodomex`，单个 wheel 开箱即用。
-- **Rust / Python 双端复用**：Rust 项目可直接依赖 `fast-gmssld-core`（零 PyO3 依赖）；Python 提供 `3.10–3.15` 跨平台预编译 wheel（Linux `x86_64`/`aarch64`、Windows `x64`、macOS `arm64`/`x86_64`）。
+- **Rust / Python 双端复用**：Rust 项目可直接依赖 `fast-gmssld-core`（零 PyO3 依赖）；Python 提供 `3.10–3.15`（含自由线程 **`3.14t` / `3.15t`**）跨平台预编译 wheel（Linux `x86_64`/`aarch64`、Windows `x64`、macOS `arm64`/`x86_64`）。
 - **完整兼容 `gmssl` 协议细节**：
   - **SM2**：支持 `mode=1`（`C1C3C2`，默认）与 `mode=0`（`C1C2C3`）；密文默认 64 字节无 `0x04` 前缀的 `C1` 格式（与 Python `gmssl` 一致），解密同时自动兼容 65 字节 `0x04` 前缀格式；签名支持裸 64 字节 `r||s` 与 ASN.1 DER（`asn1=True`）。
   - **SM3**：支持国标 `GB/T 32905-2016` 摘要、RFC 2104 `HMAC-SM3` 及 `GB/T 32918.4` KDF。
   - **SM4**：支持 `ECB` / `CBC` 模式与 `PKCS7` / `ZERO` 填充；默认全零 IV（`b"\x00" * 16`），支持运行时 `GmsslUtil.set_default_iv(...)` 或环境变量 `FAST_GMSSLD_DEFAULT_IV` 统一覆盖。
-- **异步高并发友好**：SM2 与大报文自动释放 GIL，小报文异步调用内联执行，避免线程池切换放大延迟。
+- **异步与自由线程（Free-Threaded / 无 GIL）原生支持**：模块声明 `#[pymodule(gil_used = false)]` 且内部类均为线程安全 `frozen` 实现，在 Python `3.14t` / `3.15t` 下保持真正无 GIL 并行；在常规 CPython 下 SM2 与大报文自动释放 GIL，小报文异步调用内联执行，避免线程池切换放大延迟。
 
 ---
 
@@ -214,7 +214,7 @@ assert!(sm2_ctx.verify_with_sm3(sig.as_bytes(), b"hello")?);
 
 ## 本地构建与测试
 
-依赖环境：Rust 工具链（`1.85+`，edition 2024）与 Python `3.10–3.15`（`uv` / `maturin` / `pytest`）。
+依赖环境：Rust 工具链（`1.85+`，edition 2024）与 Python `3.10–3.15`（含自由线程 `3.14t` / `3.15t`，`uv` / `maturin` / `pytest`）。
 
 ```bash
 # 1. Rust 格式检查、Clippy 与单元测试
