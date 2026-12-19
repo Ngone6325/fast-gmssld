@@ -209,6 +209,30 @@ Measured with `python benchmarks/bench_vs_gmssl.py` using fresh random payloads 
 | SM2 decrypt (32B) | 4,349.29 µs | **272.41 µs** | **16.0x** |
 | **Async GM roundtrip (300 conc.)** | **319.3 ops/s** | **128,519.6 ops/s** | **402.5x** |
 
+### Pure-Rust Comparison (`fast-gmssld-core` vs crates.io GuoMi Crates)
+
+Measured on the same machine (`rustc 1.100.1`, `--release`, `opt-level = 3`, `lto = "thin"`, `codegen-units = 1`, median of 5 runs after warmup; GB/T 32905 & GB/T 32907 vectors verified before timing):
+
+| Operation | `fast-gmssld-core` (0.3.0) | `libsm` (0.6.1) | `libsmx` (0.3.0) | `gm-sm*` (0.13 / 0.10) | `smcrypto` (0.3.1) |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| SM3 hash (32B) | **146.7 ns** (208.1 MB/s) | 358.4 ns | 192.8 ns | 266.0 ns | 624.0 ns |
+| SM3 hash (1KB) | **2.15 µs** (454.5 MB/s) | 4.03 µs | 3.12 µs | 3.48 µs | 7.90 µs |
+| SM3 hash (64KB) | **128.86 µs** (485.0 MB/s) | 224.52 µs | 187.11 µs | 207.86 µs | 499.42 µs |
+| HMAC-SM3 (32B)¹ | **300.7 ns** (101.5 MB/s) | — | 765.0 ns | — | — |
+| HMAC-SM3 (1KB)¹ | **2.38 µs** (410.9 MB/s) | — | 3.72 µs | — | — |
+| SM4 block (16B, pre-expanded)² | 123.2 ns (123.8 MB/s) | **118.3 ns** | 676.8 ns | 149.4 ns | — |
+| SM4-CBC enc (1KB)² | 9.06 µs (PKCS#7) / **8.71 µs** (raw) | **8.90 µs** | 44.18 µs | 10.43 µs | 25.16 µs |
+| SM2 sign (32B)³ | **67.04 µs** | 76.55 µs | 700.31 µs | 188.85 µs | 1,245.54 µs |
+| SM2 verify (32B)³ | **180.04 µs** | 358.77 µs | 483.51 µs | 422.12 µs | 2,438.95 µs |
+| SM2 encrypt (32B)³ | **317.98 µs** | 385.65 µs | 958.18 µs | 684.32 µs | 2,356.17 µs |
+| SM2 decrypt (32B)³ | **271.61 µs** | 341.58 µs | 634.88 µs | 585.26 µs | 1,186.01 µs |
+| SM2 keypair gen⁴ | 46.10 µs | **36.54 µs** | 318.98 µs | 46.11 µs | 1,179.73 µs |
+
+> ¹ `fast-gmssld-core` reuses pre-hashed `ipad`/`opad` states (`Sm3HmacKey`); `libsmx::sm3::hmac_sm3` is one-shot (the other crates do not ship native HMAC-SM3).  
+> ² `libsmx` uses a constant-time, table-free SM4 to resist cache-timing side channels, and its `sm4_encrypt_cbc` helper re-expands the round keys on every call without PKCS#7 padding.  
+> ³ `fast-gmssld-core` (RustCrypto `sm2 0.14`) uses constant-time `fiat-crypto` field arithmetic with precomputed basepoint tables and cached `Z_A`; `libsm` uses `num-bigint` (non-constant-time).  
+> ⁴ `Sm2Context::generate_keypair_hex` also hex-encodes both keys into `String`s.
+
 ---
 
 ## Building from Source & Running Tests
