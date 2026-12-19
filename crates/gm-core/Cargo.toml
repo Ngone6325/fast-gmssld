@@ -1,0 +1,20 @@
+[package]
+name = "fast-gmssld-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Pure-Rust GuoMi (SM2/SM3/SM4) core library powered by RustCrypto"
+keywords = ["sm2", "sm3", "sm4", "gmssl", "cryptography"]
+categories = ["cryptography"]
+
+[dependencies]
+sm3 = { workspace = true }
+hmac = { workspace = true }
+sm4 = { workspace = true }
+cbc = { workspace = true }
+ecb = { workspace = true }
+sm2 = { workspace = true }
+hex = { workspace = true }
+thiserror = { workspace = true }
+subtle = { workspace = true }

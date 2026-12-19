@@ -1,0 +1,236 @@
+# fast-gmssld
+
+[![CI](https://github.com/Ngone6325/fast-gmssld/actions/workflows/ci.yml/badge.svg)](https://github.com/Ngone6325/fast-gmssld/actions/workflows/ci.yml)
+[![Release](https://github.com/Ngone6325/fast-gmssld/actions/workflows/release.yml/badge.svg)](https://github.com/Ngone6325/fast-gmssld/actions/workflows/release.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
+**English** | [简体中文](README_CN.md)
+
+A **high-performance Rust GuoMi (SM2 / SM3 / SM4) cryptography library** powered by **RustCrypto**, shipped as both a **pure-Rust crate** (`fast-gmssld-core`) and a **zero-dependency, GIL-releasing PyO3 Python package** (`fast-gmssld`).
+
+`fast-gmssld` provides a clean `gmssl`-compatible Python API (both sync and `async`), achieving **13x – 1,399x** faster single-thread cryptography and **327x** higher async round-trip throughput compared to pure-Python `gmssl`.
+
+---
+
+## Why `fast-gmssld`?
+
+Pure-Python GuoMi implementations (`gmssl` and wrappers around it) hit severe production bottlenecks under high concurrency (FastAPI, asyncio gateways, IoT device protocols, microservices):
+
+1. **Interpreter loop overhead** — Running SM4's 32-round S-box transforms, SM3's 64-round compression, and SM2 elliptic-curve scalar multiplication in Python burns milliseconds per message.
+2. **GIL contention in `async` services** — Offloading pure-Python crypto to `anyio.to_thread` / `asyncio.to_thread` still contends on the GIL while adding ~30–100 µs of thread-pool dispatch tax on every small packet.
+3. **Heavy transitive dependencies** — Pure-Python SM2 ASN.1 encoding often requires pulling in `pycryptodomex`.
+
+`fast-gmssld` eliminates all three:
+
+```text
+Python Caller (sync / asyncio / FastAPI / anyio)
+  ├─ fast_gmssld (GmsslUtil, sm2, sm3, sm4, func + PEP 484 .pyi stubs)
+  │    ├─ Small SM3/SM4 payloads (< 64 KiB): inline Rust call (~0.5–10 µs, 0 thread-hop tax)
+  │    └─ SM2 & large payloads (>= 64 KiB): worker thread + py.detach() (0 GIL blocking)
+  ▼
+[ PyO3 Extension (_fast_gmssld) ]
+  ├─ Thread-safe bounded caches: expanded SM4 round keys, pre-hashed HMAC-SM3 pads, SM2 Z_A
+  └─ Zero-copy bytes/memoryview extraction & native hex decoding in Rust
+  ▼
+[ fast-gmssld-core (Pure Rust, zero C dependencies) ]
+  ├─ SM3 + HMAC-SM3 + KDF  (RustCrypto sm3 0.5 + hmac 0.13)
+  ├─ SM4 ECB / CBC         (RustCrypto sm4 0.6 + cbc 0.2 + ecb 0.2, PKCS#7 & Zero padding)
+  └─ SM2 PKE + DSA         (RustCrypto sm2 0.14, fiat-crypto + precomputed tables + DER)
+```
+
+### Key Features
+
+- **13x – 1,399x faster than pure-Python `gmssl`**: Built on formally verified `fiat-crypto` SM2 field arithmetic, precomputed basepoint tables, cached SM4 round keys, and pre-compressed HMAC-SM3 inner/outer states.
+- **Zero Python runtime dependencies**: Pure Rust compiled to native extension — no OpenSSL, no GmSSL C library, and no `pycryptodomex`.
+- **Dual-use architecture**: Import `fast-gmssld-core` directly in Rust services (no PyO3 dependency) or install `fast-gmssld` wheels in Python `3.10–3.15` (Linux `x86_64`/`aarch64`, Windows `x64`, macOS `arm64`/`x86_64`).
+- **Full `gmssl` interoperability**:
+  - **SM2**: Both `mode=1` (`C1C3C2`, default) and `mode=0` (`C1C2C3`); raw 64-byte `C1` (no `0x04` prefix, matching Python `gmssl`) with automatic decryption fallback for 65-byte `0x04`-prefixed ciphertexts; both raw 64-byte `r||s` and ASN.1 DER (`asn1=True`) signatures.
+  - **SM3**: Standard `GB/T 32905-2016` hash, RFC 2104 `HMAC-SM3`, and `GB/T 32918.4` KDF.
+  - **SM4**: `ECB` and `CBC` modes with `PKCS7` and `ZERO` padding; clean all-zero default IV (`b"\x00" * 16`) with optional runtime (`GmsslUtil.set_default_iv`) or environment (`FAST_GMSSLD_DEFAULT_IV`) override.
+- **Async & GIL-free**: Automatically releases the GIL (`py.detach`) for SM2 and multi-kilobyte payloads, while executing sub-microsecond small SM3/SM4 frames inline in `*_async` helpers to avoid thread-pool latency.
+
+---
+
+## Installation
+
+### Python (wheel / source)
+
+```bash
+# Install prebuilt wheel from GitHub Releases (pip or uv)
+pip install fast-gmssld-*.whl
+# or build from source
+pip install maturin
+maturin develop --release
+```
+
+Optional extras:
+
+```bash
+# Optional anyio integration for async thread offload (falls back to stdlib asyncio.to_thread automatically)
+pip install "fast-gmssld[async]"
+```
+
+### Rust (`fast-gmssld-core`)
+
+```toml
+[dependencies]
+fast-gmssld-core = { git = "https://github.com/Ngone6325/fast-gmssld.git" }
+```
+
+---
+
+## 30-Second Quickstart
+
+```python
+from fast_gmssld import GmsslUtil, sm2, sm3, sm4
+
+key_hex = "0123456789abcdeffedcba9876543210"
+iv_hex = "000102030405060708090a0b0c0d0e0f"
+
+# 1. SM4-CBC & SM3-HMAC (accepts hex str or bytes / bytearray / memoryview)
+ciphertext = GmsslUtil.sm4_enc_cbc(b"hello fast-gmssld", key_hex, iv=iv_hex)
+plaintext = GmsslUtil.sm4_dec_cbc(ciphertext, key_hex, iv=iv_hex)
+mac = GmsslUtil.sm3_hmac(key_hex, ciphertext)
+digest = GmsslUtil.sm3_hash(b"abc")
+
+# 2. SM2 encryption & signing
+priv_hex, pub_hex = GmsslUtil.sm2_generate_keypair()
+ct = GmsslUtil.sm2_enc(b"session-key", pub=pub_hex)
+pt = GmsslUtil.sm2_dec(ct, pub=pub_hex, priv=priv_hex)
+
+sig = GmsslUtil.sm2_sign(b"message", pub=pub_hex, priv=priv_hex)
+assert GmsslUtil.sm2_verify(b"message", pub=pub_hex, sig=sig)
+```
+
+---
+
+## Usage Recipes
+
+### Async / FastAPI Usage
+
+All `GmsslUtil` methods have `*_async` counterparts designed for high-concurrency `asyncio` / FastAPI services:
+
+```python
+from fast_gmssld import GmsslUtil
+
+async def protect_frame(payload: bytes, key_hex: str, iv_hex: str) -> bytes:
+    cipher = await GmsslUtil.sm4_enc_cbc_async(payload, key_hex, iv=iv_hex)
+    mac_hex = await GmsslUtil.sm3_hmac_async(key_hex, cipher)
+    return cipher + bytes.fromhex(mac_hex)
+```
+
+### Configuring a Process-Wide Default SM4-CBC IV
+
+When `iv` is omitted in `sm4_enc_cbc` / `sm4_dec_cbc`, `fast-gmssld` defaults to 16 zero bytes (`b"\x00" * 16`). If your protocol uses a fixed default IV, configure it once at startup instead of hardcoding it in the library:
+
+```python
+from fast_gmssld import GmsslUtil
+
+# Option A: programmatic setup at application startup
+GmsslUtil.set_default_iv("000102030405060708090a0b0c0d0e0f")
+
+# Option B: set environment variable before import
+# export FAST_GMSSLD_DEFAULT_IV=000102030405060708090a0b0c0d0e0f
+```
+
+### Low-Level `gmssl`-Compatible Classes (`CryptSM2`, `CryptSM4`, `sm3`)
+
+```python
+from fast_gmssld import sm2, sm3, sm4
+
+# SM4 with PKCS7 or ZERO padding
+enc = sm4.CryptSM4(mode=sm4.SM4_ENCRYPT, padding_mode=sm4.PKCS7)
+enc.set_key(bytes.fromhex("0123456789abcdeffedcba9876543210"), sm4.SM4_ENCRYPT)
+ct = enc.crypt_ecb(b"hello world")
+
+# SM2 with C1C2C3 or ASN.1 DER signatures
+priv_hex, pub_hex = sm2.CryptSM2.generate_keypair()
+ctx = sm2.CryptSM2(priv_hex, pub_hex, mode=1, asn1=True)
+der_sig = ctx.sign_with_sm3(b"payload")
+assert ctx.verify_with_sm3(der_sig, b"payload")
+
+# SM3 raw helpers
+h = sm3.sm3_hash(b"abc")
+mac = sm3.sm3_hmac(b"secret-key", b"payload")
+derived = sm3.sm3_kdf(b"0123456789abcdef", 32)
+```
+
+### Pure Rust Usage (`fast-gmssld-core`)
+
+```rust
+use fast_gmssld_core::sm2::{Sm2Context, Sm2Mode};
+use fast_gmssld_core::sm3::{Sm3HmacKey, sm3_hash_hex};
+use fast_gmssld_core::sm4::{PaddingMode, Sm4Key};
+
+let key = [0x01u8; 16];
+let iv = [0x02u8; 16];
+
+let digest = sm3_hash_hex(b"abc");
+let sm4_key = Sm4Key::new(&key)?;
+let ct = sm4_key.encrypt_cbc(&iv, b"hello", PaddingMode::Pkcs7)?;
+let pt = sm4_key.decrypt_cbc(&iv, &ct, PaddingMode::Pkcs7)?;
+
+let hmac_key = Sm3HmacKey::new(&key);
+let tag_hex = hmac_key.compute_hex(&ct);
+
+let (priv_hex, pub_hex) = Sm2Context::generate_keypair_hex();
+let sm2_ctx = Sm2Context::from_hex(Some(&priv_hex), Some(&pub_hex), Sm2Mode::C1C3C2, false, None)?;
+let sig = sm2_ctx.sign_with_sm3(b"hello", None)?;
+assert!(sm2_ctx.verify_with_sm3(sig.as_bytes(), b"hello")?);
+```
+
+---
+
+## Benchmarks (`fast-gmssld` vs `gmssl==3.2.2`)
+
+Measured with `python benchmarks/bench_vs_gmssl.py` on Windows / CPython 3.13.3 using fresh random payloads per iteration:
+
+| Operation | `gmssl==3.2.2` (Pure Python) | `fast-gmssld` (RustCrypto) | Speedup |
+| :--- | ---: | ---: | :---: |
+| SM3 hash (32B) | 222.65 µs | **0.48 µs** | **463.4x** |
+| SM3 HMAC (32B) | 882.23 µs | **1.03 µs** | **855.8x** |
+| SM3 HMAC (1KB) | 4,381.18 µs | **3.13 µs** | **1,399.0x** |
+| SM4-CBC encrypt (32B) | 154.56 µs | **0.98 µs** | **157.2x** |
+| SM4-CBC encrypt (1KB) | 3,352.23 µs | **9.42 µs** | **355.7x** |
+| SM4-CBC decrypt (32B) | 146.10 µs | **0.96 µs** | **152.4x** |
+| SM4-CBC decrypt (1KB) | 3,055.71 µs | **8.83 µs** | **346.1x** |
+| SM2 sign (32B) | 4,543.34 µs | **68.97 µs** | **65.9x** |
+| SM2 verify (32B) | 7,488.97 µs | **179.10 µs** | **41.8x** |
+| SM2 encrypt (32B) | 7,291.69 µs | **325.35 µs** | **22.4x** |
+| SM2 decrypt (32B) | 3,941.13 µs | **291.22 µs** | **13.5x** |
+| **Async GM roundtrip (300 conc.)** | **323.6 ops/s** | **105,961.7 ops/s** | **327.4x** |
+
+---
+
+## Building from Source & Running Tests
+
+Requirements: Rust toolchain (`1.85+`, edition 2024) and Python `3.10–3.15` (`uv` / `maturin` / `pytest`).
+
+```bash
+# 1. Run Rust formatting, clippy, and unit tests
+cargo fmt --all -- --check
+cargo clippy -p fast-gmssld-core --all-targets -- -D warnings
+cargo clippy -p fast-gmssld-py --features extension-module -- -D warnings
+cargo test -p fast-gmssld-core --release
+
+# 2. Build & install Python extension in release mode
+maturin develop --release
+
+# 3. Run cross-verification tests against gmssl
+pytest -v
+
+# 4. Run benchmarks
+python benchmarks/bench_vs_gmssl.py
+
+# 5. Build multi-version release wheels
+# Linux / macOS:
+bash scripts/build_linux_wheels.sh 3.11 3.12 3.13
+# Windows PowerShell:
+powershell -ExecutionPolicy Bypass -File .\scripts\build_wheels.ps1
+```
+
+---
+
+## License
+
+MIT — see [LICENSE](LICENSE).

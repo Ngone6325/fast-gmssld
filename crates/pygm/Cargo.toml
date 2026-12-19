@@ -1,0 +1,19 @@
+[package]
+name = "fast-gmssld-py"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "_fast_gmssld"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+extension-module = ["pyo3/extension-module"]
+
+[dependencies]
+fast-gmssld-core = { workspace = true }
+hex = { workspace = true }
+parking_lot = { workspace = true }
+pyo3 = { workspace = true }
