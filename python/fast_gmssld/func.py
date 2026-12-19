@@ -58,7 +58,7 @@ def pkcs7_unpadding(data: Sequence[int]) -> list[int]:
     if not data_list:
         return data_list
     pad = data_list[-1]
-    if pad <= 0 or pad > len(data_list):
+    if pad <= 0 or pad > len(data_list) or any(b != pad for b in data_list[-pad:]):
         raise ValueError("invalid PKCS#7 padding")
     return data_list[:-pad]
 

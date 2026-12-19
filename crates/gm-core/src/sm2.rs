@@ -294,9 +294,11 @@ impl Sm2Context {
             .ok_or_else(|| GmError::InvalidKey("private key is required for signing".into()))?;
         let sig = match custom_k_hex.map(str::trim).filter(|s| !s.is_empty()) {
             Some(k_hex) => sign_prehash_with_custom_k(sk.as_nonzero_scalar(), prehash, k_hex)?,
-            None => sk
-                .sign_prehash(prehash)
-                .map_err(|_| GmError::CryptoFailed("SM2 prehash signing failed".into()))?,
+            None => {
+                let normalized = normalize_prehash_32(prehash);
+                sk.sign_prehash(&normalized)
+                    .map_err(|_| GmError::CryptoFailed("SM2 prehash signing failed".into()))?
+            }
         };
         Ok(encode_signature(&sig, self.asn1))
     }
@@ -466,48 +468,347 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_sm2_encrypt_decrypt_both_modes() {
+    fn test_sm2_mode_from_int() {
+        assert_eq!(Sm2Mode::from_int(0).unwrap(), Sm2Mode::C1C2C3);
+        assert_eq!(Sm2Mode::from_int(1).unwrap(), Sm2Mode::C1C3C2);
+        assert!(matches!(
+            Sm2Mode::from_int(2),
+            Err(GmError::InvalidParam(_))
+        ));
+        assert!(matches!(
+            Sm2Mode::from_int(-1),
+            Err(GmError::InvalidParam(_))
+        ));
+    }
+
+    #[test]
+    fn test_sm2_key_parsing_variants() {
+        // Odd and short private key hex strings are left-padded to 32 bytes
+        let p1 = parse_private_key_bytes("  1 ").unwrap();
+        assert_eq!(p1[31], 1);
+        assert!(p1[..31].iter().all(|&b| b == 0));
+
+        let p2 = parse_private_key_bytes("abc").unwrap();
+        assert_eq!(&p2[30..], &[0x0A, 0xBC]);
+
+        assert!(matches!(
+            parse_private_key_bytes("   "),
+            Err(GmError::InvalidKey(_))
+        ));
+        assert!(matches!(
+            parse_private_key_bytes("zzzz"),
+            Err(GmError::InvalidHex(_))
+        ));
+        assert!(matches!(
+            parse_private_key_bytes(&"aa".repeat(33)),
+            Err(GmError::InvalidKey(_))
+        ));
+        // Zero scalar is rejected by SecretKey::from_slice
+        assert!(matches!(
+            Sm2Context::from_hex(Some(&"00".repeat(32)), None, Sm2Mode::C1C3C2, false, None),
+            Err(GmError::InvalidKey(_))
+        ));
+
+        // Public key formats: 64B raw X||Y, 65B 04||X||Y, 33B compressed
+        let (_priv_hex, pub_hex) = Sm2Context::generate_keypair_hex();
+        let pub_raw = hex::decode(&pub_hex).unwrap();
+        let pk_64 = parse_public_key_bytes(&pub_raw).unwrap();
+        let pk_65 = parse_public_key_hex(&format!("04{pub_hex}")).unwrap();
+        let compressed = pk_64.to_sec1_point(true);
+        let pk_33 = parse_public_key_bytes(compressed.as_bytes()).unwrap();
+        assert_eq!(pk_64, pk_65);
+        assert_eq!(pk_64, pk_33);
+
+        // Public key errors
+        assert!(matches!(
+            parse_public_key_hex(""),
+            Err(GmError::InvalidKey(_))
+        ));
+        assert!(matches!(
+            parse_public_key_hex("not-hex!"),
+            Err(GmError::InvalidHex(_))
+        ));
+        for bad_len in [0usize, 32, 63, 66] {
+            assert!(matches!(
+                parse_public_key_bytes(&vec![0x04u8; bad_len]),
+                Err(GmError::InvalidKey(_))
+            ));
+        }
+        // Off-curve point (all zeros)
+        assert!(matches!(
+            parse_public_key_bytes(&[0u8; 64]),
+            Err(GmError::InvalidKey(_))
+        ));
+    }
+
+    #[test]
+    fn test_sm2_context_partial_and_empty_keys() {
+        let (priv_hex, pub_hex) = Sm2Context::generate_keypair_hex();
+
+        // Private-only context derives public key automatically
+        let priv_only =
+            Sm2Context::from_hex(Some(&priv_hex), None, Sm2Mode::C1C3C2, false, None).unwrap();
+        assert!(priv_only.has_private_key());
+        assert_eq!(priv_only.mode(), Sm2Mode::C1C3C2);
+        assert!(!priv_only.asn1());
+        assert_eq!(
+            priv_only.public_key_xy_hex().as_deref(),
+            Some(pub_hex.as_str())
+        );
+
+        let ct = priv_only.encrypt(b"hello", false).unwrap();
+        assert_eq!(priv_only.decrypt(&ct).unwrap(), b"hello");
+
+        // Public-only context allows encrypt & verify, rejects decrypt & sign
+        let pub_only =
+            Sm2Context::from_hex(None, Some(&pub_hex), Sm2Mode::C1C3C2, false, None).unwrap();
+        assert!(!pub_only.has_private_key());
+        let ct2 = pub_only.encrypt(b"from-pub-only", false).unwrap();
+        assert_eq!(priv_only.decrypt(&ct2).unwrap(), b"from-pub-only");
+        assert!(matches!(
+            pub_only.decrypt(&ct2),
+            Err(GmError::InvalidKey(_))
+        ));
+        assert!(matches!(
+            pub_only.sign_with_sm3(b"msg", None),
+            Err(GmError::InvalidKey(_))
+        ));
+        assert!(matches!(
+            pub_only.sign_prehash(&[1u8; 32], None),
+            Err(GmError::InvalidKey(_))
+        ));
+
+        // Empty context rejects all operations cleanly
+        let empty = Sm2Context::from_hex(None, None, Sm2Mode::C1C2C3, true, None).unwrap();
+        assert!(!empty.has_private_key());
+        assert_eq!(empty.mode(), Sm2Mode::C1C2C3);
+        assert!(empty.asn1());
+        assert!(empty.public_key_xy_hex().is_none());
+        assert!(matches!(
+            empty.encrypt(b"a", false),
+            Err(GmError::InvalidKey(_))
+        ));
+        assert!(matches!(empty.decrypt(&ct2), Err(GmError::InvalidKey(_))));
+        assert!(matches!(
+            empty.sm3_z_digest(b"a"),
+            Err(GmError::InvalidKey(_))
+        ));
+        assert!(matches!(
+            empty.verify_with_sm3(b"00", b"a"),
+            Err(GmError::InvalidKey(_))
+        ));
+        assert!(matches!(
+            empty.verify_prehash(b"00", &[0u8; 32]),
+            Err(GmError::InvalidKey(_))
+        ));
+    }
+
+    #[test]
+    fn test_sm2_encrypt_decrypt_both_modes_and_sizes() {
         let (priv_hex, pub_hex) = Sm2Context::generate_keypair_hex();
         assert_eq!(priv_hex.len(), 64);
         assert_eq!(pub_hex.len(), 128);
 
-        for mode in [Sm2Mode::C1C3C2, Sm2Mode::C1C2C3] {
-            let ctx =
-                Sm2Context::from_hex(Some(&priv_hex), Some(&pub_hex), mode, false, None).unwrap();
-            let msg = b"session_key_1234567890abcdef";
-            let ct = ctx.encrypt(msg, false).unwrap();
-            // 64B C1 + 32B C3 + msg.len() (no 0x04 prefix!)
-            assert_eq!(ct.len(), 64 + 32 + msg.len());
-            let pt = ctx.decrypt(&ct).unwrap();
-            assert_eq!(pt, msg);
+        let ctx_c1c3c2 = Sm2Context::from_hex(
+            Some(&priv_hex),
+            Some(&pub_hex),
+            Sm2Mode::C1C3C2,
+            false,
+            None,
+        )
+        .unwrap();
+        let ctx_c1c2c3 = Sm2Context::from_hex(
+            Some(&priv_hex),
+            Some(&pub_hex),
+            Sm2Mode::C1C2C3,
+            false,
+            None,
+        )
+        .unwrap();
 
-            // Also verify 0x04-prefixed ciphertext decrypts cleanly
-            let ct04 = ctx.encrypt(msg, true).unwrap();
-            assert_eq!(ct04[0], 0x04);
-            assert_eq!(ctx.decrypt(&ct04).unwrap(), msg);
+        for (ctx, other_mode_ctx) in [(&ctx_c1c3c2, &ctx_c1c2c3), (&ctx_c1c2c3, &ctx_c1c3c2)] {
+            for len in [1usize, 16, 32, 1024, 4096] {
+                let msg: Vec<u8> = (0..len).map(|i| (i & 0xFF) as u8).collect();
+                let ct = ctx.encrypt(&msg, false).unwrap();
+                // 64B C1 + 32B C3 + msg.len() (no 0x04 prefix)
+                assert_eq!(ct.len(), 64 + 32 + msg.len());
+                assert_eq!(ctx.decrypt(&ct).unwrap(), msg);
+                // Cross-mode decrypt fails
+                assert!(matches!(
+                    other_mode_ctx.decrypt(&ct),
+                    Err(GmError::InvalidCiphertext(_))
+                ));
+
+                // 0x04-prefixed ciphertext decrypts cleanly
+                let ct04 = ctx.encrypt(&msg, true).unwrap();
+                assert_eq!(ct04[0], 0x04);
+                assert_eq!(ct04.len(), 65 + 32 + msg.len());
+                assert_eq!(ctx.decrypt(&ct04).unwrap(), msg);
+            }
         }
     }
 
     #[test]
-    fn test_sm2_sign_verify_raw_and_der_and_custom_k() {
+    fn test_sm2_encrypt_decrypt_error_paths() {
         let (priv_hex, pub_hex) = Sm2Context::generate_keypair_hex();
+        let (other_priv, other_pub) = Sm2Context::generate_keypair_hex();
+        let ctx = Sm2Context::from_hex(
+            Some(&priv_hex),
+            Some(&pub_hex),
+            Sm2Mode::C1C3C2,
+            false,
+            None,
+        )
+        .unwrap();
+        let other_ctx = Sm2Context::from_hex(
+            Some(&other_priv),
+            Some(&other_pub),
+            Sm2Mode::C1C3C2,
+            false,
+            None,
+        )
+        .unwrap();
+
+        // Empty plaintext is rejected
+        assert!(matches!(
+            ctx.encrypt(b"", false),
+            Err(GmError::InvalidParam(_))
+        ));
+
+        // Truncated ciphertexts are rejected
+        for short_len in [0usize, 1, 64, 95] {
+            assert!(matches!(
+                ctx.decrypt(&vec![0u8; short_len]),
+                Err(GmError::InvalidCiphertext(_))
+            ));
+        }
+
+        let ct = ctx.encrypt(b"sensitive payload", false).unwrap();
+
+        // Wrong private key fails decryption
+        assert!(matches!(
+            other_ctx.decrypt(&ct),
+            Err(GmError::InvalidCiphertext(_))
+        ));
+
+        // Tampering with C1, C3, or C2 fails decryption
+        for idx in [0usize, 64, ct.len() - 1] {
+            let mut tampered = ct.clone();
+            tampered[idx] ^= 0x01;
+            assert!(matches!(
+                ctx.decrypt(&tampered),
+                Err(GmError::InvalidCiphertext(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn test_sm2_sign_verify_raw_der_custom_k_and_dist_id() {
+        let (priv_hex, pub_hex) = Sm2Context::generate_keypair_hex();
+        let (_other_priv, other_pub) = Sm2Context::generate_keypair_hex();
         let msg = b"gmssl rust sm2 test payload";
+        let k_hex = "6cb28d99385c175c94f94e934817663fc176d925dd72b727260dbaae1fb2f96f";
 
         for asn1 in [false, true] {
             let ctx =
                 Sm2Context::from_hex(Some(&priv_hex), Some(&pub_hex), Sm2Mode::C1C3C2, asn1, None)
                     .unwrap();
-            let sig = ctx.sign_with_sm3(msg, None).unwrap();
-            assert!(ctx.verify_with_sm3(sig.as_bytes(), msg).unwrap());
-            assert!(!ctx.verify_with_sm3(sig.as_bytes(), b"tampered").unwrap());
+            let other_pub_ctx =
+                Sm2Context::from_hex(None, Some(&other_pub), Sm2Mode::C1C3C2, asn1, None).unwrap();
 
-            let sig_k = ctx
-                .sign_with_sm3(
+            let sig = ctx.sign_with_sm3(msg, None).unwrap();
+            let sig_raw = hex::decode(&sig).unwrap();
+            if !asn1 {
+                assert_eq!(sig.len(), 128);
+                assert_eq!(sig_raw.len(), 64);
+            }
+
+            // Verify both hex ASCII bytes and raw binary signature bytes
+            assert!(ctx.verify_with_sm3(sig.as_bytes(), msg).unwrap());
+            assert!(ctx.verify_with_sm3(&sig_raw, msg).unwrap());
+            assert!(!ctx.verify_with_sm3(sig.as_bytes(), b"tampered").unwrap());
+            assert!(!other_pub_ctx.verify_with_sm3(sig.as_bytes(), msg).unwrap());
+
+            // Malformed signatures return Ok(false), not Err
+            assert!(!ctx.verify_with_sm3(b"", msg).unwrap());
+            assert!(!ctx.verify_with_sm3(b"not-valid-hex!", msg).unwrap());
+            assert!(!ctx.verify_with_sm3(&[0u8; 10], msg).unwrap());
+
+            // Deterministic custom k produces identical signatures
+            let sig_k1 = ctx.sign_with_sm3(msg, Some(k_hex)).unwrap();
+            let sig_k2 = ctx.sign_with_sm3(msg, Some(k_hex)).unwrap();
+            assert_eq!(sig_k1, sig_k2);
+            assert!(ctx.verify_with_sm3(sig_k1.as_bytes(), msg).unwrap());
+
+            // Invalid custom k values are rejected
+            assert!(ctx.sign_with_sm3(msg, Some("00")).is_err());
+            assert!(
+                ctx.sign_with_sm3(
                     msg,
-                    Some("6cb28d99385c175c94f94e934817663fc176d925dd72b727260dbaae1fb2f96f"),
+                    Some("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff")
                 )
-                .unwrap();
-            assert!(ctx.verify_with_sm3(sig_k.as_bytes(), msg).unwrap());
+                .is_err()
+            );
+            assert!(ctx.sign_with_sm3(msg, Some("zz")).is_err());
+        }
+
+        // Custom distinguishing ID (Z_A) isolation
+        let ctx_default = Sm2Context::from_hex(
+            Some(&priv_hex),
+            Some(&pub_hex),
+            Sm2Mode::C1C3C2,
+            false,
+            None,
+        )
+        .unwrap();
+        let ctx_custom = Sm2Context::from_hex(
+            Some(&priv_hex),
+            Some(&pub_hex),
+            Sm2Mode::C1C3C2,
+            false,
+            Some("alice@example.com"),
+        )
+        .unwrap();
+        assert_ne!(
+            ctx_default.sm3_z_digest(msg).unwrap(),
+            ctx_custom.sm3_z_digest(msg).unwrap()
+        );
+        let sig_custom = ctx_custom.sign_with_sm3(msg, None).unwrap();
+        assert!(
+            ctx_custom
+                .verify_with_sm3(sig_custom.as_bytes(), msg)
+                .unwrap()
+        );
+        assert!(
+            !ctx_default
+                .verify_with_sm3(sig_custom.as_bytes(), msg)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn test_sm2_prehash_sign_verify_all_lengths() {
+        let (priv_hex, pub_hex) = Sm2Context::generate_keypair_hex();
+        let k_hex = "6cb28d99385c175c94f94e934817663fc176d925dd72b727260dbaae1fb2f96f";
+        let digests: [&[u8]; 3] = [
+            b"short-digest", // < 32 bytes (left-padded)
+            &[0x33u8; 32],   // exact 32 bytes
+            &[0x44u8; 48],   // > 32 bytes (truncated to 32)
+        ];
+
+        for asn1 in [false, true] {
+            let ctx =
+                Sm2Context::from_hex(Some(&priv_hex), Some(&pub_hex), Sm2Mode::C1C3C2, asn1, None)
+                    .unwrap();
+            for digest in digests {
+                for custom_k in [None, Some(k_hex)] {
+                    let sig = ctx.sign_prehash(digest, custom_k).unwrap();
+                    assert!(ctx.verify_prehash(sig.as_bytes(), digest).unwrap());
+                    let mut wrong = digest.to_vec();
+                    wrong[0] ^= 0xFF;
+                    assert!(!ctx.verify_prehash(sig.as_bytes(), &wrong).unwrap());
+                }
+            }
         }
     }
 }

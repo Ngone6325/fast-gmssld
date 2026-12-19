@@ -183,7 +183,16 @@ assert!(sm2_ctx.verify_with_sm3(sig.as_bytes(), b"hello")?);
 
 ## Benchmarks (`fast-gmssld` vs `gmssl==3.2.2`)
 
-Measured with `python benchmarks/bench_vs_gmssl.py` on Windows / CPython 3.13.3 using fresh random payloads per iteration:
+Measured with `python benchmarks/bench_vs_gmssl.py` using fresh random payloads per iteration.
+
+**Test Machine Configuration:**
+
+- **CPU**: AMD Ryzen 7 7840HS (8 physical cores / 16 threads, 3.80 GHz base)
+- **RAM**: 24 GB
+- **OS**: Windows 11 Pro (64-bit, Build 26300)
+- **Rust**: `rustc 1.100.1` (`--release`, `opt-level = 3`, `lto = "thin"`, `codegen-units = 1`)
+- **Python**: CPython 3.13.3
+- **Baseline**: `gmssl==3.2.2` (Pure Python)
 
 | Operation | `gmssl==3.2.2` (Pure Python) | `fast-gmssld` (RustCrypto) | Speedup |
 | :--- | ---: | ---: | :---: |

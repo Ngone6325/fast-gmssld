@@ -184,7 +184,16 @@ assert!(sm2_ctx.verify_with_sm3(sig.as_bytes(), b"hello")?);
 
 ## 性能对比（`fast-gmssld` vs `gmssl==3.2.2`）
 
-在 Windows / CPython 3.13.3 下运行 `python benchmarks/bench_vs_gmssl.py`（每次迭代均为动态随机载荷）：
+运行 `python benchmarks/bench_vs_gmssl.py`（每次迭代均为动态随机载荷）测得以下结果。
+
+**测试机器配置：**
+
+- **CPU**：AMD Ryzen 7 7840HS（8 核 16 线程，基础频率 3.80 GHz）
+- **内存**：24 GB
+- **操作系统**：Windows 11 Pro（64 位，Build 26300）
+- **Rust 编译器**：`rustc 1.100.1`（`--release`，`opt-level = 3`，`lto = "thin"`，`codegen-units = 1`）
+- **Python 环境**：CPython 3.13.3
+- **对比基准**：`gmssl==3.2.2`（纯 Python 实现）
 
 | 场景 | `gmssl==3.2.2`（纯 Python） | `fast-gmssld`（RustCrypto） | 提速倍数 |
 | :--- | ---: | ---: | :---: |

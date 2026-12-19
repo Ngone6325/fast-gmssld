@@ -287,17 +287,195 @@ mod tests {
         assert_eq!(ct, expected);
         let dec = k.decrypt_ecb(&ct, PaddingMode::None).unwrap();
         assert_eq!(dec, pt);
+
+        let mut block: [u8; 16] = pt.as_slice().try_into().unwrap();
+        k.encrypt_block(&mut block);
+        assert_eq!(&block[..], expected.as_slice());
+        k.decrypt_block(&mut block);
+        assert_eq!(&block[..], pt.as_slice());
     }
 
     #[test]
-    fn test_sm4_cbc_pkcs7_and_zero() {
+    fn test_sm4_gb_million_iterations() {
+        // GB/T 32907-2016 Appendix A.2: 1,000,000 repeated encryptions
         let key = hex::decode("0123456789abcdeffedcba9876543210").unwrap();
-        let msg = b"hello sm4 cbc mode test!";
-        for mode in [PaddingMode::Pkcs7, PaddingMode::Zero] {
-            let k = Sm4Key::new(&key).unwrap();
-            let ct = k.encrypt_cbc(&DEFAULT_IV, msg, mode).unwrap();
-            let pt = k.decrypt_cbc(&DEFAULT_IV, &ct, mode).unwrap();
-            assert_eq!(pt, msg);
+        let initial: [u8; 16] = hex::decode("0123456789abcdeffedcba9876543210")
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let expected: [u8; 16] = hex::decode("595298c7c6fd271f0402f804c33d3f66")
+            .unwrap()
+            .try_into()
+            .unwrap();
+
+        let k = Sm4Key::new(&key).unwrap();
+        let mut block = initial;
+        for _ in 0..1_000_000 {
+            k.encrypt_block(&mut block);
+        }
+        assert_eq!(block, expected);
+
+        for _ in 0..1_000_000 {
+            k.decrypt_block(&mut block);
+        }
+        assert_eq!(block, initial);
+    }
+
+    #[test]
+    fn test_sm4_all_padding_modes_and_boundaries() {
+        let key = hex::decode("0123456789abcdeffedcba9876543210").unwrap();
+        let iv = hex::decode("000102030405060708090a0b0c0d0e0f").unwrap();
+        let k = Sm4Key::new(&key).unwrap();
+
+        // PKCS#7 across block boundaries
+        for len in [0, 1, 15, 16, 17, 31, 32, 1024] {
+            let msg: Vec<u8> = (0..len).map(|i| ((i % 251) + 1) as u8).collect();
+            let expected_ct_len = (len / 16 + 1) * 16;
+
+            let ct_ecb = k.encrypt_ecb(&msg, PaddingMode::Pkcs7).unwrap();
+            assert_eq!(ct_ecb.len(), expected_ct_len);
+            assert_eq!(k.decrypt_ecb(&ct_ecb, PaddingMode::Pkcs7).unwrap(), msg);
+
+            let ct_cbc = k.encrypt_cbc(&iv, &msg, PaddingMode::Pkcs7).unwrap();
+            assert_eq!(ct_cbc.len(), expected_ct_len);
+            assert_eq!(
+                k.decrypt_cbc(&iv, &ct_cbc, PaddingMode::Pkcs7).unwrap(),
+                msg
+            );
+        }
+
+        // Zero padding (non-zero trailing bytes roundtrip losslessly; empty strips back to empty)
+        for len in [0, 1, 15, 16, 17, 31, 32, 1024] {
+            let msg: Vec<u8> = (0..len).map(|i| ((i % 250) + 1) as u8).collect();
+            let expected_ct_len = (len / 16 + 1) * 16;
+
+            let ct_ecb = k.encrypt_ecb(&msg, PaddingMode::Zero).unwrap();
+            assert_eq!(ct_ecb.len(), expected_ct_len);
+            assert_eq!(k.decrypt_ecb(&ct_ecb, PaddingMode::Zero).unwrap(), msg);
+
+            let ct_cbc = k.encrypt_cbc(&iv, &msg, PaddingMode::Zero).unwrap();
+            assert_eq!(ct_cbc.len(), expected_ct_len);
+            assert_eq!(k.decrypt_cbc(&iv, &ct_cbc, PaddingMode::Zero).unwrap(), msg);
+        }
+
+        // Unpadded aligned blocks
+        for len in [0, 16, 32, 1024] {
+            let msg: Vec<u8> = (0..len).map(|i| (i & 0xFF) as u8).collect();
+            let ct_ecb = k.encrypt_ecb(&msg, PaddingMode::None).unwrap();
+            assert_eq!(ct_ecb.len(), len);
+            assert_eq!(k.decrypt_ecb(&ct_ecb, PaddingMode::None).unwrap(), msg);
+
+            let ct_cbc = k.encrypt_cbc(&iv, &msg, PaddingMode::None).unwrap();
+            assert_eq!(ct_cbc.len(), len);
+            assert_eq!(k.decrypt_cbc(&iv, &ct_cbc, PaddingMode::None).unwrap(), msg);
+        }
+    }
+
+    #[test]
+    fn test_sm4_oneshot_and_mode_properties() {
+        let key = hex::decode("0123456789abcdeffedcba9876543210").unwrap();
+        let iv_a = DEFAULT_IV;
+        let iv_b = [0xAAu8; 16];
+        let repeated_blocks = [0x42u8; 32];
+
+        let ct_ecb = sm4_enc_ecb(&repeated_blocks, &key).unwrap();
+        assert_eq!(&ct_ecb[0..16], &ct_ecb[16..32]);
+        assert_eq!(sm4_dec_ecb(&ct_ecb, &key).unwrap(), repeated_blocks);
+
+        let ct_cbc_a = sm4_enc_cbc(&repeated_blocks, &key, &iv_a).unwrap();
+        let ct_cbc_b = sm4_enc_cbc(&repeated_blocks, &key, &iv_b).unwrap();
+        assert_ne!(&ct_cbc_a[0..16], &ct_cbc_a[16..32]);
+        assert_ne!(ct_cbc_a, ct_cbc_b);
+        assert_eq!(
+            sm4_dec_cbc(&ct_cbc_a, &key, &iv_a).unwrap(),
+            repeated_blocks
+        );
+        assert_eq!(
+            sm4_dec_cbc(&ct_cbc_b, &key, &iv_b).unwrap(),
+            repeated_blocks
+        );
+    }
+
+    #[test]
+    fn test_sm4_error_paths_and_padding_enum() {
+        assert_eq!(PaddingMode::from_int(0), PaddingMode::Pkcs7);
+        assert_eq!(PaddingMode::from_int(1), PaddingMode::Zero);
+        assert_eq!(PaddingMode::from_int(2), PaddingMode::None);
+        assert_eq!(PaddingMode::from_int(-1), PaddingMode::None);
+
+        for bad_len in [0usize, 15, 17, 32] {
+            let bad_key = vec![0u8; bad_len];
+            assert!(matches!(Sm4Key::new(&bad_key), Err(GmError::InvalidKey(_))));
+        }
+
+        let key = [0x11u8; 16];
+        let k = Sm4Key::new(&key).unwrap();
+
+        for bad_iv_len in [0usize, 15, 17, 32] {
+            let bad_iv = vec![0u8; bad_iv_len];
+            assert!(matches!(
+                k.encrypt_cbc(&bad_iv, b"abc", PaddingMode::Pkcs7),
+                Err(GmError::InvalidIvLength(n)) if n == bad_iv_len
+            ));
+            assert!(matches!(
+                k.decrypt_cbc(&bad_iv, &[0u8; 16], PaddingMode::Pkcs7),
+                Err(GmError::InvalidIvLength(n)) if n == bad_iv_len
+            ));
+        }
+
+        // Empty ciphertext decrypt returns empty vector
+        assert!(k.decrypt_ecb(&[], PaddingMode::Pkcs7).unwrap().is_empty());
+        assert!(
+            k.decrypt_cbc(&DEFAULT_IV, &[], PaddingMode::Pkcs7)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Unaligned plaintext for PaddingMode::None
+        for bad_len in [1usize, 15, 17] {
+            let buf = vec![0x5Au8; bad_len];
+            assert!(matches!(
+                k.encrypt_ecb(&buf, PaddingMode::None),
+                Err(GmError::InvalidParam(_))
+            ));
+            assert!(matches!(
+                k.encrypt_cbc(&DEFAULT_IV, &buf, PaddingMode::None),
+                Err(GmError::InvalidParam(_))
+            ));
+            // Unaligned ciphertext for all decrypt modes
+            for mode in [PaddingMode::Pkcs7, PaddingMode::Zero, PaddingMode::None] {
+                assert!(matches!(
+                    k.decrypt_ecb(&buf, mode),
+                    Err(GmError::InvalidCiphertext(_))
+                ));
+                assert!(matches!(
+                    k.decrypt_cbc(&DEFAULT_IV, &buf, mode),
+                    Err(GmError::InvalidCiphertext(_))
+                ));
+            }
+        }
+
+        // Corrupted PKCS#7 padding blocks
+        for bad_block in [
+            [0x00u8; 16], // pad byte 0 is invalid
+            [0x11u8; 16], // pad byte 17 > 16 is invalid
+            [
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 0xFF,
+                0x02, // inconsistent pad bytes
+            ],
+        ] {
+            let ct_ecb = k.encrypt_ecb(&bad_block, PaddingMode::None).unwrap();
+            assert!(matches!(
+                k.decrypt_ecb(&ct_ecb, PaddingMode::Pkcs7),
+                Err(GmError::InvalidCiphertext(_))
+            ));
+            let ct_cbc = k
+                .encrypt_cbc(&DEFAULT_IV, &bad_block, PaddingMode::None)
+                .unwrap();
+            assert!(matches!(
+                k.decrypt_cbc(&DEFAULT_IV, &ct_cbc, PaddingMode::Pkcs7),
+                Err(GmError::InvalidCiphertext(_))
+            ));
         }
     }
 }

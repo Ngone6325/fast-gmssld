@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import importlib.metadata
 import os
+import platform
+import subprocess
+import sys
 import time
 
 import anyio
@@ -100,7 +104,64 @@ async def bench_async_frame_roundtrip(total_ops: int = 2400, concurrency: int = 
     print(f"Async Speedup: {new_rps / old_rps:.1f}x")
 
 
+def _detect_cpu_model() -> str:
+    if sys.platform == "win32":
+        try:
+            import winreg
+
+            with winreg.OpenKey(
+                winreg.HKEY_LOCAL_MACHINE,
+                r"HARDWARE\DESCRIPTION\System\CentralProcessor\0",
+            ) as key:
+                val, _ = winreg.QueryValueEx(key, "ProcessorNameString")
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+        except OSError:
+            pass
+    elif sys.platform == "darwin":
+        try:
+            out = subprocess.check_output(
+                ["sysctl", "-n", "machdep.cpu.brand_string"], text=True, timeout=2
+            ).strip()
+            if out:
+                return out
+        except (OSError, subprocess.SubprocessError):
+            pass
+    elif sys.platform.startswith("linux"):
+        try:
+            with open("/proc/cpuinfo", encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    if line.lower().startswith("model name"):
+                        _, _, name = line.partition(":")
+                        if name.strip():
+                            return name.strip()
+        except OSError:
+            pass
+    return platform.processor() or platform.machine() or "unknown"
+
+
+def _pkg_version(name: str) -> str:
+    try:
+        return importlib.metadata.version(name)
+    except importlib.metadata.PackageNotFoundError:
+        return "unknown"
+
+
+def print_environment() -> None:
+    cpu = _detect_cpu_model()
+    threads = os.cpu_count() or 0
+    os_desc = f"{platform.system()} {platform.release()} ({platform.version()}, {platform.machine()})"
+    py_desc = f"{platform.python_implementation()} {platform.python_version()}"
+    print("=== Benchmark Environment ===")
+    print(f"CPU         : {cpu} ({threads} logical threads)")
+    print(f"OS          : {os_desc}")
+    print(f"Python      : {py_desc}")
+    print(f"fast-gmssld : {_pkg_version('fast-gmssld')}")
+    print(f"gmssl       : {_pkg_version('gmssl')}\n")
+
+
 def main() -> None:
+    print_environment()
     priv_hex, pub_hex = GmsslUtil.sm2_generate_keypair()
     sm2_ct = GmsslUtil.sm2_enc(PAYLOAD_32B, pub_hex, "")
     sm2_sig = GmsslUtil.sm2_sign(PAYLOAD_32B, pub_hex, priv_hex)
