@@ -1,7 +1,9 @@
-use std::borrow::Cow;
-use std::collections::HashMap;
+mod cache;
+
+use std::mem::MaybeUninit;
 use std::sync::{Arc, LazyLock};
 
+use cache::{DEFAULT_SHARD_CAPACITY, ShardedClockCache};
 use fast_gmssld_core::sm2::{Sm2Context, Sm2Mode};
 use fast_gmssld_core::sm3::{Sm3HmacKey, sm3_hash, sm3_hash_hex, sm3_kdf_hex};
 use fast_gmssld_core::sm4::{PaddingMode, Sm4Key};
@@ -9,21 +11,24 @@ use fast_gmssld_core::{DEFAULT_IV, GmError};
 use parking_lot::RwLock;
 use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::PyValueError;
+use pyo3::ffi;
+use pyo3::intern;
 use pyo3::prelude::*;
-use pyo3::types::{PyByteArray, PyBytes, PyString};
+use pyo3::sync::critical_section::with_critical_section;
+use pyo3::types::{PyByteArray, PyBytes, PyMemoryView, PyString};
 
-const MAX_CACHE_ENTRIES: usize = 2048;
 const GIL_RELEASE_THRESHOLD: usize = 512;
+const INLINE_BUF_CAP: usize = 64;
 
-static SM4_KEY_CACHE: LazyLock<RwLock<HashMap<[u8; 16], Sm4Key>>> =
-    LazyLock::new(|| RwLock::new(HashMap::with_capacity(256)));
+static SM4_KEY_CACHE: LazyLock<ShardedClockCache<[u8; 16], Sm4Key>> =
+    LazyLock::new(|| ShardedClockCache::with_shard_capacity(DEFAULT_SHARD_CAPACITY));
 
-static SM3_HMAC_CACHE: LazyLock<RwLock<HashMap<Vec<u8>, Sm3HmacKey>>> =
-    LazyLock::new(|| RwLock::new(HashMap::with_capacity(256)));
+static SM3_HMAC_CACHE: LazyLock<ShardedClockCache<Vec<u8>, Sm3HmacKey>> =
+    LazyLock::new(|| ShardedClockCache::with_shard_capacity(DEFAULT_SHARD_CAPACITY));
 
 type Sm2CacheKey = (Option<String>, Option<String>, i32, bool);
-static SM2_CTX_CACHE: LazyLock<RwLock<HashMap<Sm2CacheKey, Arc<Sm2Context>>>> =
-    LazyLock::new(|| RwLock::new(HashMap::with_capacity(128)));
+static SM2_CTX_CACHE: LazyLock<ShardedClockCache<Sm2CacheKey, Arc<Sm2Context>>> =
+    LazyLock::new(|| ShardedClockCache::with_shard_capacity(DEFAULT_SHARD_CAPACITY));
 
 static CURRENT_DEFAULT_IV: LazyLock<RwLock<[u8; 16]>> = LazyLock::new(|| {
     let initial = std::env::var("FAST_GMSSLD_DEFAULT_IV")
@@ -42,29 +47,13 @@ fn get_or_insert_sm4_key(key: &[u8]) -> PyResult<Sm4Key> {
     let key_arr: [u8; 16] = key
         .try_into()
         .map_err(|_| PyValueError::new_err("SM4 key must be exactly 16 bytes"))?;
-    if let Some(cached) = SM4_KEY_CACHE.read().get(&key_arr) {
-        return Ok(cached.clone());
-    }
-    let created = Sm4Key::new(&key_arr).map_err(map_err)?;
-    let mut guard = SM4_KEY_CACHE.write();
-    if guard.len() >= MAX_CACHE_ENTRIES {
-        guard.clear();
-    }
-    guard.insert(key_arr, created.clone());
-    Ok(created)
+    SM4_KEY_CACHE
+        .get_or_try_insert_with(key_arr, || Sm4Key::new(&key_arr))
+        .map_err(map_err)
 }
 
 fn get_or_insert_hmac_key(key: &[u8]) -> Sm3HmacKey {
-    if let Some(cached) = SM3_HMAC_CACHE.read().get(key) {
-        return cached.clone();
-    }
-    let created = Sm3HmacKey::new(key);
-    let mut guard = SM3_HMAC_CACHE.write();
-    if guard.len() >= MAX_CACHE_ENTRIES {
-        guard.clear();
-    }
-    guard.insert(key.to_vec(), created.clone());
-    created
+    SM3_HMAC_CACHE.get_or_insert_with_borrowed(key, || key.to_vec(), || Sm3HmacKey::new(key))
 }
 
 fn get_or_insert_sm2_ctx(
@@ -74,66 +63,216 @@ fn get_or_insert_sm2_ctx(
     asn1: bool,
 ) -> PyResult<Arc<Sm2Context>> {
     let cache_key = (priv_hex, pub_hex, mode, asn1);
-    if let Some(cached) = SM2_CTX_CACHE.read().get(&cache_key) {
-        return Ok(Arc::clone(cached));
-    }
-    let sm2_mode = Sm2Mode::from_int(mode).map_err(map_err)?;
-    let created = Arc::new(
-        Sm2Context::from_hex(
-            cache_key.0.as_deref(),
-            cache_key.1.as_deref(),
-            sm2_mode,
-            asn1,
-            None,
-        )
-        .map_err(map_err)?,
-    );
-    let mut guard = SM2_CTX_CACHE.write();
-    if guard.len() >= MAX_CACHE_ENTRIES {
-        guard.clear();
-    }
-    guard.insert(cache_key, Arc::clone(&created));
-    Ok(created)
+    SM2_CTX_CACHE
+        .get_or_try_insert_with(cache_key.clone(), || {
+            let sm2_mode = Sm2Mode::from_int(mode)?;
+            Ok(Arc::new(Sm2Context::from_hex(
+                cache_key.0.as_deref(),
+                cache_key.1.as_deref(),
+                sm2_mode,
+                asn1,
+                None,
+            )?))
+        })
+        .map_err(map_err)
 }
 
-/// Extract bytes from `bytes | bytearray | memoryview` without unnecessary copies.
-fn extract_raw_bytes<'a, 'py>(obj: &'a Bound<'py, PyAny>) -> PyResult<Cow<'a, [u8]>> {
+/// Stack-allocated RAII guard for a readonly, C-contiguous `Py_buffer` backed by an immutable `PyBytes`.
+///
+/// SAFETY: `raw` is acquired while attached to Python, verified to be backed by an exact `PyBytes`
+/// (immutable and never resized), and dropped strictly after any `py.detach` closure completes.
+struct PinnedBytesBuffer {
+    raw: ffi::Py_buffer,
+}
+
+unsafe impl Send for PinnedBytesBuffer {}
+
+impl PinnedBytesBuffer {
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        let len = self.raw.len;
+        if len <= 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(self.raw.buf.cast::<u8>(), len as usize) }
+        }
+    }
+}
+
+impl Drop for PinnedBytesBuffer {
+    fn drop(&mut self) {
+        unsafe { ffi::PyBuffer_Release(&mut self.raw) };
+    }
+}
+
+/// Byte input representation avoiding heap allocation on hot paths:
+/// - `Borrowed`: zero-copy slice from immutable `bytes` or stack IV buffer.
+/// - `Pinned`: zero-copy view over a C-contiguous `memoryview` backed by exact `bytes`.
+/// - `Inline`: stack snapshot (up to `INLINE_BUF_CAP` bytes) for short `bytearray`,
+///   writable `memoryview`, and hex strings (no `malloc`, race-free under `3.14t`/`3.15t`).
+/// - `Owned`: single heap allocation for large mutable buffers, strided views, or long hex strings.
+enum RawBytes<'a> {
+    Borrowed(&'a [u8]),
+    Pinned(PinnedBytesBuffer),
+    Inline {
+        buf: [u8; INLINE_BUF_CAP],
+        len: usize,
+    },
+    Owned(Vec<u8>),
+}
+
+impl RawBytes<'_> {
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            RawBytes::Borrowed(s) => s,
+            RawBytes::Pinned(p) => p.as_slice(),
+            RawBytes::Inline { buf, len } => &buf[..*len],
+            RawBytes::Owned(v) => v.as_slice(),
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+}
+
+#[inline]
+fn snapshot_slice(slice: &[u8]) -> RawBytes<'static> {
+    if slice.len() <= INLINE_BUF_CAP {
+        let mut buf = [0u8; INLINE_BUF_CAP];
+        buf[..slice.len()].copy_from_slice(slice);
+        RawBytes::Inline {
+            buf,
+            len: slice.len(),
+        }
+    } else {
+        RawBytes::Owned(slice.to_vec())
+    }
+}
+
+fn copy_pybuffer(py: Python<'_>, buf: &PyBuffer<u8>) -> PyResult<RawBytes<'static>> {
+    let len = buf.item_count();
+    if len <= INLINE_BUF_CAP {
+        let mut stack = [0u8; INLINE_BUF_CAP];
+        buf.copy_to_slice(py, &mut stack[..len])?;
+        Ok(RawBytes::Inline { buf: stack, len })
+    } else {
+        Ok(RawBytes::Owned(buf.to_vec(py)?))
+    }
+}
+
+fn extract_memoryview<'py>(obj: &Bound<'py, PyAny>) -> PyResult<RawBytes<'py>> {
+    let py = obj.py();
+    let mut raw = MaybeUninit::<ffi::Py_buffer>::uninit();
+    // Try acquiring a readonly C-contiguous view directly on the stack (no Box allocation).
+    let rc =
+        unsafe { ffi::PyObject_GetBuffer(obj.as_ptr(), raw.as_mut_ptr(), ffi::PyBUF_CONTIG_RO) };
+    if rc == 0 {
+        let pinned = PinnedBytesBuffer {
+            raw: unsafe { raw.assume_init() },
+        };
+        if pinned.raw.itemsize == 1 && pinned.raw.len >= 0 {
+            let base = obj.getattr(intern!(py, "obj"))?;
+            // Only borrow zero-copy when the underlying owner is an exact immutable `bytes`.
+            // `memoryview(bytearray).toreadonly()` reports readonly=True yet can still mutate concurrently.
+            if base.is_exact_instance_of::<PyBytes>() && pinned.raw.readonly != 0 {
+                return Ok(RawBytes::Pinned(pinned));
+            }
+            let copied = with_critical_section(&base, || snapshot_slice(pinned.as_slice()));
+            return Ok(copied);
+        }
+        // Non-byte element format: drop `pinned` before delegating to PyBuffer<u8>.
+        drop(pinned);
+    } else {
+        // Clear BufferError (e.g., non-C-contiguous slice) and let PyBuffer<u8> handle or report it.
+        let _ = PyErr::take(py);
+    }
+
+    let buf = PyBuffer::<u8>::get(obj)?;
+    if let Ok(base) = obj.getattr(intern!(py, "obj")) {
+        return with_critical_section(&base, || copy_pybuffer(py, &buf));
+    }
+    copy_pybuffer(py, &buf)
+}
+
+/// Extract bytes from `bytes | bytearray | memoryview` without unnecessary heap allocations.
+fn extract_raw_bytes<'a, 'py>(obj: &'a Bound<'py, PyAny>) -> PyResult<RawBytes<'a>> {
     if let Ok(b) = obj.cast::<PyBytes>() {
-        return Ok(Cow::Borrowed(b.as_bytes()));
+        return Ok(RawBytes::Borrowed(b.as_bytes()));
     }
     if let Ok(ba) = obj.cast::<PyByteArray>() {
-        return Ok(Cow::Owned(ba.to_vec()));
+        // SAFETY: Critical section prevents concurrent mutation/resize on free-threaded Python.
+        return Ok(with_critical_section(ba, || {
+            snapshot_slice(unsafe { ba.as_bytes() })
+        }));
+    }
+    if obj.is_instance_of::<PyMemoryView>() {
+        return extract_memoryview(obj);
     }
     if let Ok(buf) = PyBuffer::<u8>::get(obj) {
-        let len = buf.item_count();
-        let mut out = vec![0u8; len];
-        buf.copy_to_slice(obj.py(), &mut out)?;
-        return Ok(Cow::Owned(out));
+        return copy_pybuffer(obj.py(), &buf);
     }
     Err(PyValueError::new_err(
         "expected bytes, bytearray, or memoryview",
     ))
 }
 
-/// Normalize `HexBytes` (`str` -> hex decode, `bytes | bytearray | memoryview` -> raw bytes).
-fn extract_hex_or_bytes<'a, 'py>(obj: &'a Bound<'py, PyAny>) -> PyResult<Cow<'a, [u8]>> {
+#[inline]
+fn decode_hex_bytes_no_ws(raw: &[u8], err_prefix: &str) -> PyResult<RawBytes<'static>> {
+    if !raw.len().is_multiple_of(2) {
+        return Err(PyValueError::new_err(format!("{err_prefix}: odd length")));
+    }
+    let out_len = raw.len() / 2;
+    if out_len <= INLINE_BUF_CAP {
+        let mut buf = [0u8; INLINE_BUF_CAP];
+        hex::decode_to_slice(raw, &mut buf[..out_len])
+            .map_err(|e| PyValueError::new_err(format!("{err_prefix}: {e}")))?;
+        Ok(RawBytes::Inline { buf, len: out_len })
+    } else {
+        let decoded =
+            hex::decode(raw).map_err(|e| PyValueError::new_err(format!("{err_prefix}: {e}")))?;
+        Ok(RawBytes::Owned(decoded))
+    }
+}
+
+/// Normalize `HexBytes` (`str` -> hex decode without redundant allocation, `bytes | bytearray | memoryview` -> raw bytes).
+fn extract_hex_or_bytes<'a, 'py>(obj: &'a Bound<'py, PyAny>) -> PyResult<RawBytes<'a>> {
     if let Ok(s) = obj.cast::<PyString>() {
-        let text = s.to_str()?;
-        let trimmed: String = text.chars().filter(|c| !c.is_ascii_whitespace()).collect();
-        let decoded = hex::decode(&trimmed)
-            .map_err(|e| PyValueError::new_err(format!("non-hexadecimal number found: {e}")))?;
-        return Ok(Cow::Owned(decoded));
+        let raw = s.to_str()?.as_bytes();
+        // Fast path: skip whitespace stripping allocation when no ASCII whitespace is present.
+        if !raw.iter().any(u8::is_ascii_whitespace) {
+            return decode_hex_bytes_no_ws(raw, "non-hexadecimal number found");
+        }
+        if raw.len() <= INLINE_BUF_CAP * 2 {
+            let mut stripped = [0u8; INLINE_BUF_CAP * 2];
+            let mut n = 0usize;
+            for &b in raw {
+                if !b.is_ascii_whitespace() {
+                    stripped[n] = b;
+                    n += 1;
+                }
+            }
+            return decode_hex_bytes_no_ws(&stripped[..n], "non-hexadecimal number found");
+        }
+        let stripped: Vec<u8> = raw
+            .iter()
+            .copied()
+            .filter(|b| !b.is_ascii_whitespace())
+            .collect();
+        return decode_hex_bytes_no_ws(&stripped, "non-hexadecimal number found");
     }
     extract_raw_bytes(obj)
 }
 
 /// Normalize `Sequence[int] | bytes | bytearray | memoryview` (for `sm3.sm3_hash`).
-fn extract_bytes_or_int_seq<'a, 'py>(obj: &'a Bound<'py, PyAny>) -> PyResult<Cow<'a, [u8]>> {
+fn extract_bytes_or_int_seq<'a, 'py>(obj: &'a Bound<'py, PyAny>) -> PyResult<RawBytes<'a>> {
     if let Ok(raw) = extract_raw_bytes(obj) {
         return Ok(raw);
     }
     let vec: Vec<u8> = obj.extract()?;
-    Ok(Cow::Owned(vec))
+    Ok(RawBytes::Owned(vec))
 }
 
 /// Normalize SM2 key (`str | bytes | bytearray | memoryview | None`) matching `GmsslUtil._to_sm2_key_hex`.
@@ -153,16 +292,17 @@ fn extract_sm2_key_hex(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Option<String
         });
     }
     let raw = extract_raw_bytes(val)?;
-    if raw.is_empty() {
+    let slice = raw.as_slice();
+    if slice.is_empty() {
         return Ok(None);
     }
-    if let Ok(ascii) = std::str::from_utf8(&raw)
+    if let Ok(ascii) = std::str::from_utf8(slice)
         && ascii.len().is_multiple_of(2)
         && ascii.bytes().all(|b| b.is_ascii_hexdigit())
     {
         return Ok(Some(ascii.to_string()));
     }
-    Ok(Some(hex::encode(raw.as_ref())))
+    Ok(Some(hex::encode(slice)))
 }
 
 // ── SM3 functions ────────────────────────────────────────────────────────────
@@ -171,11 +311,11 @@ fn extract_sm2_key_hex(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Option<String
 #[pyfunction]
 fn sm3_hash_raw(py: Python<'_>, msg: &Bound<'_, PyAny>) -> PyResult<String> {
     let data = extract_bytes_or_int_seq(msg)?;
-    if data.len() >= GIL_RELEASE_THRESHOLD {
-        let slice = data.as_ref();
+    let slice = data.as_slice();
+    if slice.len() >= GIL_RELEASE_THRESHOLD {
         Ok(py.detach(|| sm3_hash_hex(slice)))
     } else {
-        Ok(sm3_hash_hex(data.as_ref()))
+        Ok(sm3_hash_hex(slice))
     }
 }
 
@@ -183,11 +323,11 @@ fn sm3_hash_raw(py: Python<'_>, msg: &Bound<'_, PyAny>) -> PyResult<String> {
 #[pyfunction]
 fn sm3_hash_util(py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<String> {
     let bytes = extract_hex_or_bytes(data)?;
-    if bytes.len() >= GIL_RELEASE_THRESHOLD {
-        let slice = bytes.as_ref();
+    let slice = bytes.as_slice();
+    if slice.len() >= GIL_RELEASE_THRESHOLD {
         Ok(py.detach(|| sm3_hash_hex(slice)))
     } else {
-        Ok(sm3_hash_hex(bytes.as_ref()))
+        Ok(sm3_hash_hex(slice))
     }
 }
 
@@ -200,12 +340,12 @@ fn sm3_hmac_raw(
 ) -> PyResult<String> {
     let key_bytes = extract_raw_bytes(key)?;
     let data_bytes = extract_raw_bytes(data)?;
-    let hmac_key = get_or_insert_hmac_key(key_bytes.as_ref());
-    if data_bytes.len() >= GIL_RELEASE_THRESHOLD {
-        let slice = data_bytes.as_ref();
+    let hmac_key = get_or_insert_hmac_key(key_bytes.as_slice());
+    let slice = data_bytes.as_slice();
+    if slice.len() >= GIL_RELEASE_THRESHOLD {
         Ok(py.detach(|| hmac_key.compute_hex(slice)))
     } else {
-        Ok(hmac_key.compute_hex(data_bytes.as_ref()))
+        Ok(hmac_key.compute_hex(slice))
     }
 }
 
@@ -218,12 +358,12 @@ fn sm3_hmac_util(
 ) -> PyResult<String> {
     let key_bytes = extract_hex_or_bytes(key)?;
     let data_bytes = extract_hex_or_bytes(data)?;
-    let hmac_key = get_or_insert_hmac_key(key_bytes.as_ref());
-    if data_bytes.len() >= GIL_RELEASE_THRESHOLD {
-        let slice = data_bytes.as_ref();
+    let hmac_key = get_or_insert_hmac_key(key_bytes.as_slice());
+    let slice = data_bytes.as_slice();
+    if slice.len() >= GIL_RELEASE_THRESHOLD {
         Ok(py.detach(|| hmac_key.compute_hex(slice)))
     } else {
-        Ok(hmac_key.compute_hex(data_bytes.as_ref()))
+        Ok(hmac_key.compute_hex(slice))
     }
 }
 
@@ -236,11 +376,10 @@ fn sm3_kdf(z: &Bound<'_, PyAny>, klen: f64) -> PyResult<String> {
         return Ok(String::new());
     }
     let z_raw = extract_raw_bytes(z)?;
-    let z_str = std::str::from_utf8(z_raw.as_ref())
+    let z_str = std::str::from_utf8(z_raw.as_slice())
         .map_err(|e| PyValueError::new_err(format!("invalid UTF-8 hex bytes in sm3_kdf: {e}")))?;
-    let z_bytes = hex::decode(z_str)
-        .map_err(|e| PyValueError::new_err(format!("invalid hex in sm3_kdf: {e}")))?;
-    Ok(sm3_kdf_hex(&z_bytes, klen_int as usize))
+    let z_bytes = decode_hex_bytes_no_ws(z_str.as_bytes(), "invalid hex in sm3_kdf")?;
+    Ok(sm3_kdf_hex(z_bytes.as_slice(), klen_int as usize))
 }
 
 // ── SM4 functions & class ────────────────────────────────────────────────────
@@ -262,7 +401,7 @@ fn sm4_util<'py>(
         return Err(PyValueError::new_err("key is required for SM4 operations"));
     }
     let key_bytes = extract_hex_or_bytes(key_obj)?;
-    let sm4_key = get_or_insert_sm4_key(key_bytes.as_ref())?;
+    let sm4_key = get_or_insert_sm4_key(key_bytes.as_slice())?;
     let data_bytes = extract_hex_or_bytes(data)?;
     let pad = PaddingMode::from_int(padding);
 
@@ -273,13 +412,13 @@ fn sm4_util<'py>(
     };
 
     let iv_arr_buf: [u8; 16];
-    let iv_cow: Option<Cow<'_, [u8]>> = match mode {
+    let iv_bytes: Option<RawBytes<'_>> = match mode {
         "ecb" => None,
         "cbc" => match iv {
             Some(iv_obj) if !iv_obj.is_none() => Some(extract_hex_or_bytes(iv_obj)?),
             _ => {
                 iv_arr_buf = *CURRENT_DEFAULT_IV.read();
-                Some(Cow::Borrowed(&iv_arr_buf[..]))
+                Some(RawBytes::Borrowed(&iv_arr_buf[..]))
             }
         },
         _ => {
@@ -289,16 +428,18 @@ fn sm4_util<'py>(
         }
     };
 
+    let data_slice = data_bytes.as_slice();
+    let iv_slice_opt = iv_bytes.as_ref().map(RawBytes::as_slice);
     let run = || -> fast_gmssld_core::Result<Vec<u8>> {
-        match (is_enc, iv_cow.as_deref()) {
-            (true, None) => sm4_key.encrypt_ecb(data_bytes.as_ref(), pad),
-            (false, None) => sm4_key.decrypt_ecb(data_bytes.as_ref(), pad),
-            (true, Some(iv_slice)) => sm4_key.encrypt_cbc(iv_slice, data_bytes.as_ref(), pad),
-            (false, Some(iv_slice)) => sm4_key.decrypt_cbc(iv_slice, data_bytes.as_ref(), pad),
+        match (is_enc, iv_slice_opt) {
+            (true, None) => sm4_key.encrypt_ecb(data_slice, pad),
+            (false, None) => sm4_key.decrypt_ecb(data_slice, pad),
+            (true, Some(iv_slice)) => sm4_key.encrypt_cbc(iv_slice, data_slice, pad),
+            (false, Some(iv_slice)) => sm4_key.decrypt_cbc(iv_slice, data_slice, pad),
         }
     };
 
-    let out = if data_bytes.len() >= GIL_RELEASE_THRESHOLD {
+    let out = if data_slice.len() >= GIL_RELEASE_THRESHOLD {
         py.detach(run)
     } else {
         run()
@@ -359,7 +500,7 @@ impl RustSm4 {
 
     fn set_key(&self, key: &Bound<'_, PyAny>, mode: i32) -> PyResult<()> {
         let key_bytes = extract_raw_bytes(key)?;
-        let sm4_key = get_or_insert_sm4_key(key_bytes.as_ref())?;
+        let sm4_key = get_or_insert_sm4_key(key_bytes.as_slice())?;
         let mut guard = self.state.write();
         guard.key = Some(sm4_key);
         guard.mode = mode;
@@ -384,14 +525,15 @@ impl RustSm4 {
             )
         };
         let data = extract_raw_bytes(input_data)?;
+        let data_slice = data.as_slice();
         let run = || {
             if is_enc {
-                sm4_key.encrypt_ecb(data.as_ref(), pad)
+                sm4_key.encrypt_ecb(data_slice, pad)
             } else {
-                sm4_key.decrypt_ecb(data.as_ref(), pad)
+                sm4_key.decrypt_ecb(data_slice, pad)
             }
         };
-        let out = if data.len() >= GIL_RELEASE_THRESHOLD {
+        let out = if data_slice.len() >= GIL_RELEASE_THRESHOLD {
             py.detach(run)
         } else {
             run()
@@ -420,14 +562,16 @@ impl RustSm4 {
         };
         let iv_bytes = extract_raw_bytes(iv)?;
         let data = extract_raw_bytes(input_data)?;
+        let iv_slice = iv_bytes.as_slice();
+        let data_slice = data.as_slice();
         let run = || {
             if is_enc {
-                sm4_key.encrypt_cbc(iv_bytes.as_ref(), data.as_ref(), pad)
+                sm4_key.encrypt_cbc(iv_slice, data_slice, pad)
             } else {
-                sm4_key.decrypt_cbc(iv_bytes.as_ref(), data.as_ref(), pad)
+                sm4_key.decrypt_cbc(iv_slice, data_slice, pad)
             }
         };
-        let out = if data.len() >= GIL_RELEASE_THRESHOLD {
+        let out = if data_slice.len() >= GIL_RELEASE_THRESHOLD {
             py.detach(run)
         } else {
             run()
@@ -453,7 +597,8 @@ fn sm2_util(
     mode: i32,
     asn1: bool,
 ) -> PyResult<Py<PyAny>> {
-    let data_bytes = extract_hex_or_bytes(data)?.into_owned();
+    let data_bytes = extract_hex_or_bytes(data)?;
+    let data_slice = data_bytes.as_slice();
     let pub_hex = extract_sm2_key_hex(pub_key)?;
     let priv_hex = extract_sm2_key_hex(priv_key)?;
     let ctx = get_or_insert_sm2_ctx(priv_hex, pub_hex, mode, asn1)?;
@@ -461,17 +606,17 @@ fn sm2_util(
     match op {
         "enc" => {
             let ct = py
-                .detach(|| ctx.encrypt(&data_bytes, false))
+                .detach(|| ctx.encrypt(data_slice, false))
                 .map_err(map_err)?;
             Ok(PyBytes::new(py, &ct).into_any().unbind())
         }
         "dec" => {
-            let pt = py.detach(|| ctx.decrypt(&data_bytes)).map_err(map_err)?;
+            let pt = py.detach(|| ctx.decrypt(data_slice)).map_err(map_err)?;
             Ok(PyBytes::new(py, &pt).into_any().unbind())
         }
         "sign" => {
             let s = py
-                .detach(|| ctx.sign_with_sm3(&data_bytes, None))
+                .detach(|| ctx.sign_with_sm3(data_slice, None))
                 .map_err(map_err)?;
             Ok(PyString::new(py, &s).into_any().unbind())
         }
@@ -481,13 +626,14 @@ fn sm2_util(
             if sig_obj.is_none() {
                 return Err(PyValueError::new_err("sig is required when op='verify'"));
             }
-            let sig_bytes: Vec<u8> = if let Ok(s) = sig_obj.cast::<PyString>() {
-                s.to_str()?.as_bytes().to_vec()
+            let sig_buf = if let Ok(s) = sig_obj.cast::<PyString>() {
+                RawBytes::Borrowed(s.to_str()?.as_bytes())
             } else {
-                extract_raw_bytes(sig_obj)?.into_owned()
+                extract_raw_bytes(sig_obj)?
             };
+            let sig_slice = sig_buf.as_slice();
             let ok = py
-                .detach(|| ctx.verify_with_sm3(&sig_bytes, &data_bytes))
+                .detach(|| ctx.verify_with_sm3(sig_slice, data_slice))
                 .map_err(map_err)?;
             Ok(ok.into_pyobject(py)?.to_owned().into_any().unbind())
         }
@@ -524,9 +670,10 @@ impl RustSm2 {
         py: Python<'py>,
         data: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyBytes>> {
-        let raw = extract_raw_bytes(data)?.into_owned();
+        let raw = extract_raw_bytes(data)?;
+        let slice = raw.as_slice();
         let ct = py
-            .detach(|| self.ctx.encrypt(&raw, false))
+            .detach(|| self.ctx.encrypt(slice, false))
             .map_err(map_err)?;
         Ok(PyBytes::new(py, &ct))
     }
@@ -536,8 +683,9 @@ impl RustSm2 {
         py: Python<'py>,
         data: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyBytes>> {
-        let raw = extract_raw_bytes(data)?.into_owned();
-        let pt = py.detach(|| self.ctx.decrypt(&raw)).map_err(map_err)?;
+        let raw = extract_raw_bytes(data)?;
+        let slice = raw.as_slice();
+        let pt = py.detach(|| self.ctx.decrypt(slice)).map_err(map_err)?;
         Ok(PyBytes::new(py, &pt))
     }
 
@@ -548,9 +696,9 @@ impl RustSm2 {
         data: &Bound<'_, PyAny>,
         k_hex: Option<&str>,
     ) -> PyResult<String> {
-        let raw = extract_raw_bytes(data)?.into_owned();
-        let k_owned = k_hex.map(str::to_owned);
-        py.detach(|| self.ctx.sign_prehash(&raw, k_owned.as_deref()))
+        let raw = extract_raw_bytes(data)?;
+        let slice = raw.as_slice();
+        py.detach(|| self.ctx.sign_prehash(slice, k_hex))
             .map_err(map_err)
     }
 
@@ -560,13 +708,15 @@ impl RustSm2 {
         sign: &Bound<'_, PyAny>,
         data: &Bound<'_, PyAny>,
     ) -> PyResult<bool> {
-        let sig_bytes: Vec<u8> = if let Ok(s) = sign.cast::<PyString>() {
-            s.to_str()?.as_bytes().to_vec()
+        let sig_buf = if let Ok(s) = sign.cast::<PyString>() {
+            RawBytes::Borrowed(s.to_str()?.as_bytes())
         } else {
-            extract_raw_bytes(sign)?.into_owned()
+            extract_raw_bytes(sign)?
         };
-        let raw = extract_raw_bytes(data)?.into_owned();
-        py.detach(|| self.ctx.verify_prehash(&sig_bytes, &raw))
+        let raw = extract_raw_bytes(data)?;
+        let sig_slice = sig_buf.as_slice();
+        let slice = raw.as_slice();
+        py.detach(|| self.ctx.verify_prehash(sig_slice, slice))
             .map_err(map_err)
     }
 
@@ -577,9 +727,9 @@ impl RustSm2 {
         data: &Bound<'_, PyAny>,
         random_hex_str: Option<&str>,
     ) -> PyResult<String> {
-        let raw = extract_raw_bytes(data)?.into_owned();
-        let k_owned = random_hex_str.map(str::to_owned);
-        py.detach(|| self.ctx.sign_with_sm3(&raw, k_owned.as_deref()))
+        let raw = extract_raw_bytes(data)?;
+        let slice = raw.as_slice();
+        py.detach(|| self.ctx.sign_with_sm3(slice, random_hex_str))
             .map_err(map_err)
     }
 
@@ -589,19 +739,21 @@ impl RustSm2 {
         sign: &Bound<'_, PyAny>,
         data: &Bound<'_, PyAny>,
     ) -> PyResult<bool> {
-        let sig_bytes: Vec<u8> = if let Ok(s) = sign.cast::<PyString>() {
-            s.to_str()?.as_bytes().to_vec()
+        let sig_buf = if let Ok(s) = sign.cast::<PyString>() {
+            RawBytes::Borrowed(s.to_str()?.as_bytes())
         } else {
-            extract_raw_bytes(sign)?.into_owned()
+            extract_raw_bytes(sign)?
         };
-        let raw = extract_raw_bytes(data)?.into_owned();
-        py.detach(|| self.ctx.verify_with_sm3(&sig_bytes, &raw))
+        let raw = extract_raw_bytes(data)?;
+        let sig_slice = sig_buf.as_slice();
+        let slice = raw.as_slice();
+        py.detach(|| self.ctx.verify_with_sm3(sig_slice, slice))
             .map_err(map_err)
     }
 
     fn sm3_z_hex(&self, data: &Bound<'_, PyAny>) -> PyResult<String> {
         let raw = extract_raw_bytes(data)?;
-        let digest = self.ctx.sm3_z_digest(raw.as_ref()).map_err(map_err)?;
+        let digest = self.ctx.sm3_z_digest(raw.as_slice()).map_err(map_err)?;
         Ok(hex::encode(digest))
     }
 
@@ -623,11 +775,11 @@ fn sm3_digest_bytes<'py>(
     data: &Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, PyBytes>> {
     let raw = extract_raw_bytes(data)?;
-    let out = if raw.len() >= GIL_RELEASE_THRESHOLD {
-        let slice = raw.as_ref();
+    let slice = raw.as_slice();
+    let out = if slice.len() >= GIL_RELEASE_THRESHOLD {
         py.detach(|| sm3_hash(slice))
     } else {
-        sm3_hash(raw.as_ref())
+        sm3_hash(slice)
     };
     Ok(PyBytes::new(py, &out))
 }
@@ -643,7 +795,7 @@ fn get_default_iv<'py>(py: Python<'py>) -> Bound<'py, PyBytes> {
 #[pyfunction]
 fn set_default_iv<'py>(py: Python<'py>, iv: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyBytes>> {
     let raw = extract_hex_or_bytes(iv)?;
-    let arr: [u8; 16] = raw.as_ref().try_into().map_err(|_| {
+    let arr: [u8; 16] = raw.as_slice().try_into().map_err(|_| {
         PyValueError::new_err(format!(
             "SM4 IV must be exactly 16 bytes, got {}",
             raw.len()

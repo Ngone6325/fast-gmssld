@@ -178,7 +178,7 @@ dependencies = [
 
 [[package]]
 name = "fast-gmssld-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cbc",
  "ecb",
@@ -193,7 +193,7 @@ dependencies = [
 
 [[package]]
 name = "fast-gmssld-py"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "fast-gmssld-core",
  "hex",

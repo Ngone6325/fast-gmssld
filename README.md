@@ -8,7 +8,7 @@
 
 A **high-performance Rust GuoMi (SM2 / SM3 / SM4) cryptography library** powered by **RustCrypto**, shipped as both a **pure-Rust crate** (`fast-gmssld-core`) and a **zero-dependency, GIL-releasing PyO3 Python package** (`fast-gmssld`).
 
-`fast-gmssld` provides a clean `gmssl`-compatible Python API (both sync and `async`), achieving **13x – 1,399x** faster single-thread cryptography and **327x** higher async round-trip throughput compared to pure-Python `gmssl`.
+`fast-gmssld` provides a clean `gmssl`-compatible Python API (both sync and `async`), achieving **16x – 1,493x** faster single-thread cryptography and **402x** higher async round-trip throughput compared to pure-Python `gmssl`.
 
 ---
 
@@ -29,8 +29,8 @@ Python Caller (sync / asyncio / FastAPI / anyio)
   │    └─ SM2 & large payloads (>= 64 KiB): worker thread + py.detach() (0 GIL blocking)
   ▼
 [ PyO3 Extension (_fast_gmssld) ]
-  ├─ Thread-safe bounded caches: expanded SM4 round keys, pre-hashed HMAC-SM3 pads, SM2 Z_A
-  └─ Zero-copy bytes/memoryview extraction & native hex decoding in Rust
+  ├─ 16-shard Clock (approx-LRU) bitset caches: expanded SM4 round keys, HMAC-SM3 pads, SM2 Z_A
+  └─ Zero-copy bytes/immutable memoryview, 64B stack snapshots & zero-alloc hex decoding in Rust
   ▼
 [ fast-gmssld-core (Pure Rust, zero C dependencies) ]
   ├─ SM3 + HMAC-SM3 + KDF  (RustCrypto sm3 0.5 + hmac 0.13)
@@ -40,7 +40,7 @@ Python Caller (sync / asyncio / FastAPI / anyio)
 
 ### Key Features
 
-- **13x – 1,399x faster than pure-Python `gmssl`**: Built on formally verified `fiat-crypto` SM2 field arithmetic, precomputed basepoint tables, cached SM4 round keys, and pre-compressed HMAC-SM3 inner/outer states.
+- **16x – 1,493x faster than pure-Python `gmssl`**: Built on formally verified `fiat-crypto` SM2 field arithmetic, precomputed basepoint tables, 16-shard Clock bitset caches (SM4 round keys, pre-compressed HMAC-SM3 states, SM2 `Z_A`), stack-inline hex/buffer decoding, and zero-copy immutable `memoryview` reads.
 - **Zero Python runtime dependencies**: Pure Rust compiled to native extension — no OpenSSL, no GmSSL C library, and no `pycryptodomex`.
 - **Dual-use architecture**: Import `fast-gmssld-core` directly in Rust services (no PyO3 dependency) or install `fast-gmssld` wheels in Python `3.10–3.15` including **free-threaded `3.14t` / `3.15t`** (`gil_used = false`, Linux `x86_64`/`aarch64`, Windows `x64`, macOS `arm64`/`x86_64`).
 - **Full `gmssl` interoperability**:
@@ -196,18 +196,18 @@ Measured with `python benchmarks/bench_vs_gmssl.py` using fresh random payloads 
 
 | Operation | `gmssl==3.2.2` (Pure Python) | `fast-gmssld` (RustCrypto) | Speedup |
 | :--- | ---: | ---: | :---: |
-| SM3 hash (32B) | 222.65 µs | **0.48 µs** | **463.4x** |
-| SM3 HMAC (32B) | 882.23 µs | **1.03 µs** | **855.8x** |
-| SM3 HMAC (1KB) | 4,381.18 µs | **3.13 µs** | **1,399.0x** |
-| SM4-CBC encrypt (32B) | 154.56 µs | **0.98 µs** | **157.2x** |
-| SM4-CBC encrypt (1KB) | 3,352.23 µs | **9.42 µs** | **355.7x** |
-| SM4-CBC decrypt (32B) | 146.10 µs | **0.96 µs** | **152.4x** |
-| SM4-CBC decrypt (1KB) | 3,055.71 µs | **8.83 µs** | **346.1x** |
-| SM2 sign (32B) | 4,543.34 µs | **68.97 µs** | **65.9x** |
-| SM2 verify (32B) | 7,488.97 µs | **179.10 µs** | **41.8x** |
-| SM2 encrypt (32B) | 7,291.69 µs | **325.35 µs** | **22.4x** |
-| SM2 decrypt (32B) | 3,941.13 µs | **291.22 µs** | **13.5x** |
-| **Async GM roundtrip (300 conc.)** | **323.6 ops/s** | **105,961.7 ops/s** | **327.4x** |
+| SM3 hash (32B) | 213.42 µs | **0.46 µs** | **468.4x** |
+| SM3 HMAC (32B) | 876.74 µs | **0.75 µs** | **1,161.5x** |
+| SM3 HMAC (1KB) | 4,284.99 µs | **2.87 µs** | **1,493.3x** |
+| SM4-CBC encrypt (32B) | 156.28 µs | **0.74 µs** | **210.1x** |
+| SM4-CBC encrypt (1KB) | 3,342.48 µs | **9.16 µs** | **364.9x** |
+| SM4-CBC decrypt (32B) | 142.39 µs | **0.73 µs** | **195.2x** |
+| SM4-CBC decrypt (1KB) | 3,097.43 µs | **8.52 µs** | **363.4x** |
+| SM2 sign (32B) | 4,530.82 µs | **67.08 µs** | **67.5x** |
+| SM2 verify (32B) | 7,438.60 µs | **169.60 µs** | **43.9x** |
+| SM2 encrypt (32B) | 7,238.81 µs | **315.40 µs** | **23.0x** |
+| SM2 decrypt (32B) | 4,349.29 µs | **272.41 µs** | **16.0x** |
+| **Async GM roundtrip (300 conc.)** | **319.3 ops/s** | **128,519.6 ops/s** | **402.5x** |
 
 ---
 

@@ -43,6 +43,37 @@ class TestInputTypesAndBoundaries(unittest.TestCase):
         self.assertEqual(GmsslUtil.sm4_enc_cbc(sliced_mv, bytearray(SAMPLE_KEY_BYTES), SAMPLE_IV_HEX.upper()), expected_ct)
         self.assertEqual(GmsslUtil.sm4_dec_cbc(memoryview(expected_ct), key_spaced, iv_mv), raw)
 
+        # Nested, empty, readonly-over-bytearray, strided, and large memoryviews
+        nested_mv = memoryview(memoryview(b"AA" + raw + b"BB")[1:-1])[1:-1]
+        self.assertEqual(GmsslUtil.sm3_hash(nested_mv), expected_hash)
+        self.assertEqual(GmsslUtil.sm3_hash(memoryview(raw)[2:2]), GmsslUtil.sm3_hash(b""))
+
+        large_raw = os.urandom(70_000)
+        large_mv_slice = memoryview(b"HEAD" + large_raw + b"TAIL")[4:-4]
+        self.assertEqual(GmsslUtil.sm3_hash(large_mv_slice), GmsslUtil.sm3_hash(large_raw))
+        large_ba_ro = memoryview(bytearray(large_raw)).toreadonly()
+        self.assertEqual(GmsslUtil.sm3_hash(large_ba_ro), GmsslUtil.sm3_hash(large_raw))
+
+        small_ba_ro = memoryview(bytearray(raw)).toreadonly()
+        self.assertEqual(GmsslUtil.sm3_hash(small_ba_ro), expected_hash)
+
+        # Non-contiguous (strided) memoryview falls back cleanly
+        interleaved = bytes(b for x in raw for b in (x, 0xFF))
+        strided_mv = memoryview(interleaved)[::2]
+        self.assertFalse(strided_mv.c_contiguous)
+        self.assertEqual(GmsslUtil.sm3_hash(strided_mv), expected_hash)
+
+        # Released memoryview raises ValueError; multi-byte cast raises error on raw path
+        released = memoryview(b"abc")
+        released.release()
+        with self.assertRaises(ValueError):
+            GmsslUtil.sm3_hash(released)
+
+        # Long hex string (> 512 chars) with whitespace
+        long_raw = os.urandom(300)
+        long_hex_ws = " \n".join(long_raw.hex()[i : i + 16] for i in range(0, 600, 16))
+        self.assertEqual(GmsslUtil.sm3_hash(long_hex_ws), GmsslUtil.sm3_hash(long_raw))
+
     def test_sm3_invalid_inputs_and_kdf_edges(self):
         with self.assertRaises(ValueError):
             GmsslUtil.sm3_hash("abc")  # odd length hex
@@ -492,6 +523,33 @@ class TestConcurrencyAndCacheStress(unittest.TestCase):
             futures = [pool.submit(worker, tid) for tid in range(8)]
             for fut in futures:
                 fut.result()
+
+    def test_concurrent_readonly_memoryview_over_mutating_bytearray(self):
+        """memoryview(bytearray).toreadonly() must snapshot safely under concurrent mutation."""
+        buf = bytearray(os.urandom(1024))
+        ro_view = memoryview(buf).toreadonly()
+        stop = False
+
+        def mutator() -> None:
+            i = 0
+            while not stop:
+                buf[i & 1023] = (i * 37) & 0xFF
+                i += 1
+
+        def reader() -> None:
+            for _ in range(500):
+                digest = GmsslUtil.sm3_hash(ro_view)
+                self.assertEqual(len(digest), 64)
+                mac = GmsslUtil.sm3_hmac(SAMPLE_KEY_BYTES, ro_view)
+                self.assertEqual(len(mac), 64)
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            m = pool.submit(mutator)
+            readers = [pool.submit(reader) for _ in range(3)]
+            for r in readers:
+                r.result()
+            stop = True
+            m.result()
 
     def test_free_threaded_gil_remains_disabled(self):
         """On Python 3.14t/3.15t, importing & using fast_gmssld must not re-enable the GIL."""
