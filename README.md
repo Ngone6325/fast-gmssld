@@ -2,6 +2,7 @@
 
 [![CI](https://github.com/Ngone6325/fast-gmssld/actions/workflows/ci.yml/badge.svg)](https://github.com/Ngone6325/fast-gmssld/actions/workflows/ci.yml)
 [![Release](https://github.com/Ngone6325/fast-gmssld/actions/workflows/release.yml/badge.svg)](https://github.com/Ngone6325/fast-gmssld/actions/workflows/release.yml)
+[![PyPI](https://img.shields.io/pypi/v/fast-gmssld.svg)](https://pypi.org/project/fast-gmssld/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 **English** | [简体中文](README_CN.md)
@@ -53,11 +54,11 @@ Python Caller (sync / asyncio / FastAPI / anyio)
 
 ## Installation
 
-### Python (wheel / source)
+### Python (PyPI / source)
 
 ```bash
-# Install prebuilt wheel from GitHub Releases (pip or uv)
-pip install fast-gmssld-*.whl
+# Install prebuilt wheel from PyPI (pip or uv)
+pip install fast-gmssld
 # or build from source
 pip install maturin
 maturin develop --release

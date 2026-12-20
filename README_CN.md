@@ -2,6 +2,7 @@
 
 [![CI](https://github.com/Ngone6325/fast-gmssld/actions/workflows/ci.yml/badge.svg)](https://github.com/Ngone6325/fast-gmssld/actions/workflows/ci.yml)
 [![Release](https://github.com/Ngone6325/fast-gmssld/actions/workflows/release.yml/badge.svg)](https://github.com/Ngone6325/fast-gmssld/actions/workflows/release.yml)
+[![PyPI](https://img.shields.io/pypi/v/fast-gmssld.svg)](https://pypi.org/project/fast-gmssld/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 [English](README.md) | **简体中文**
@@ -53,11 +54,11 @@ Python 调用方（同步 / asyncio / FastAPI / anyio）
 
 ## 安装
 
-### Python（Wheel / 源码安装）
+### Python（PyPI / 源码安装）
 
 ```bash
-# 从 GitHub Releases 安装对应平台预编译 wheel（pip 或 uv）
-pip install fast-gmssld-*.whl
+# 从 PyPI 安装对应平台预编译 wheel（pip 或 uv）
+pip install fast-gmssld
 
 # 或从源码编译安装
 pip install maturin
